@@ -27,6 +27,8 @@ Write the plan in prompts/02-decision-engine.md, then stop and wait for my appro
 
 **Approved 2026-12-29**, with two changes: two locked rules give the strictest answer (no ladder among locked rules), and fixed characters are counted on the pattern as written, before `~` is expanded. Also: keep "Ways around it" as the checklist for the parser and hook plans, pointed to from AGENTS.md. Then build, run all checks, commit and push.
 
+**Changed 2026-12-29 after an outside review**, by the owner: fixed characters are counted on the normalized form, after `~` is expanded (this reverses the approval change above). With the old count an unlocked deny on `~/.ssh/*` lost to an allow on `/Users/dev/*`, and a deny on `~/x` lost to an allow on `/Users/dev/x`, though they name the same file. Also: a tool name wrong only in letter case (`bash`, `webfetch`, `read`) is a load error that names the right spelling.
+
 ## Goal
 
 When this is done, `packages/engine` can read a rules file (as text) and answer one question for any tool call: allow, ask, deny or no decision, with the rule that decided and a reason a person can act on. Nothing calls it yet. The hook plan and the replay plan will both call this same code, so they always agree.
@@ -72,7 +74,8 @@ Defaults I picked, all approved. The owner changed two at approval (marked *Owne
 
 - **Decide per command, then combine.** Each command (or the one file, or the tool) is decided on its own; then the strictest answer wins for the call. A lock wins only for its own command: a locked allow on `npm test` cannot rescue `npm test && rm -rf ~`. Because otherwise "locked beats everything" would let one allowed command carry a dangerous one.
 - **Two locked rules: the strictest wins** (deny > ask > allow), with no ladder among locked rules; equal answers report the first in the file. *Owner, at approval.* Because a locked deny must never lose. Trade-off: a lock can never carve out an exception; write the exception as an unlocked rule and leave the broad rule unlocked, or accept the deny. The rejected option ran the ladder among locked rules, so a narrow locked allow beat a broad locked deny.
-- **Fixed characters are counted on the pattern as written in the rules file, before `~` is expanded.** *Owner, at approval.* Because the same rules must give the same answer on every Mac, whatever the user's name. Matching still uses the expanded form.
+- **Fixed characters are counted on the normalized pattern, after `~` is expanded** (and after collapsing, NFC and, for paths, lower-casing): the same text the call is matched against. *Owner, after an outside review; reverses the count as written.* Because two spellings of one file must count the same: `~/x` and `/Users/dev/x` tie, and the tie goes to deny. The cost: a `~` rule against a `*`-first rule can give a different answer on a Mac with a longer home folder name.
+- **A tool name that differs from a known Claude Code tool only in letter case is a load error** naming the right spelling (`tool names are case-sensitive: write 'Bash'`). *Owner, after the review.* Because tool names match exactly, so a rule on `bash` would silently never apply. Unknown names (MCP tools) still load. The list comes from https://code.claude.com/docs/en/tools-reference.
 - **`*` has one meaning everywhere:** zero or more of any character, including `/`, spaces and newlines. The pattern must match the whole text, start to end. Because one meaning is easier to explain and test than shell or glob rules. So `git push *` does not match a bare `git push` (it needs the space), which is why the sample writes `git push*`; and `*/.env` matches `.env` in any folder. `**` is the same as `*`. No other character is special.
 - **Matching is done by a small hand-written loop, not a regular expression.** A regular expression can be made very slow by some inputs, and its `.` does not match newlines. The loop takes time in proportion to the text length times the pattern length, at worst.
 - **A pattern must have at least one fixed character.** A rule that matches everything is a whole-tool rule and should be written as one (no `command:` or `path:`).
@@ -158,7 +161,7 @@ Fields: `id`, `tool` (a name or a list), `decision` (`allow`, `ask`, `deny`), `r
 
 ### Eight example calls
 
-Current folder `/Users/dev/Projects/app`, home `/Users/dev`. Fixed characters are counted as written, before `~` is expanded: `git *` = 4, `git push*` = 8, `*/.env` = 5, `~/Projects/app/*` = 15.
+Current folder `/Users/dev/Projects/app`, home `/Users/dev`. Fixed characters are counted on the normalized pattern, after `~` is expanded: `git *` = 4, `git push*` = 8, `*/.env` = 5, `~/Projects/app/*` → `/users/dev/projects/app/*` = 24.
 
 | # | Call | Matching rules (rung) | Answer | Why |
 |---|---|---|---|---|
@@ -167,8 +170,8 @@ Current folder `/Users/dev/Projects/app`, home `/Users/dev`. Fixed characters ar
 | 3 | Bash: `git status` then `rm -rf ~` | cmd 1: git-status → allow. cmd 2: no-delete-home (exact, locked) → deny | **deny**, no-delete-home | Strictest command wins. |
 | 4 | Bash: `echo "rm -rf ~"` (words `echo`, `rm -rf ~`) | none: the text is `echo rm -rf ~`, and `rm -rf ~` must match from the start | **none** | Harmless look-alike. |
 | 5 | Bash: `git log` then `sh` (from `git log \| sh`) | cmd 1: git-any → allow. cmd 2: no rule → none | **none** | none > allow: one allowed command never hides an unknown one. |
-| 6 | Read: `a/../.env` → `/Users/dev/Projects/app/.env` | env-files (pattern, 5, locked), project-files (pattern, 15) | **deny**, env-files | Locked beats more specific. |
-| 7 | Same as 6, but env-files **without** `locked: true` | project-files (15) beats env-files (5) | **allow**, project-files | The ladder's trap, see below. |
+| 6 | Read: `a/../.env` → `/Users/dev/Projects/app/.env` | env-files (pattern, 5, locked), project-files (pattern, 24) | **deny**, env-files | Locked beats more specific. |
+| 7 | Same as 6, but env-files **without** `locked: true` | project-files (24) beats env-files (5) | **allow**, project-files | The ladder's trap, see below. |
 | 8 | WebFetch: any URL | web (whole tool) | **ask**, web | Whole-tool rule. |
 
 Row 7 is the honest cost of the owner's ladder: a broad deny loses to a narrower allow. The same happens with `git push origin *` allow (16) against `*--force*` deny (7). The answer is to lock the rules that must never lose, as the sample does. The dashboard and replay plans should show which rule decided, so a surprise like row 7 is visible.
@@ -226,14 +229,14 @@ type Decision = {
   2. `decide(call, rules, where)`: check the input shape; if rules are invalid → deny naming the first problem's line and rule.
   3. Turn the call into parts: one per Bash command, or one file path, or one tool.
   4. For each part, find the rules whose tool matches and whose command or path matches (commands: joined words with `~` expanded; paths: normalized, lower-cased, NFC). The rule's pattern gets the same treatment as the call, so both sides compare in one form.
-  5. Pick the winner. If any locked rule matches: the strictest locked rule (deny > ask > allow), then file order. Otherwise: rung, then fixed characters (counted as written), then deny > ask > allow, then file order. No match → none.
+  5. Pick the winner. If any locked rule matches: the strictest locked rule (deny > ask > allow), then file order. Otherwise: rung, then fixed characters (counted on the normalized pattern), then deny > ask > allow, then file order. No match → none.
   6. Combine parts: deny > ask > none > allow. Build the reason from the deciding part.
   7. Any thrown error in 1–6 → deny, "The rules engine failed, so this call is blocked."
 - **Path normalizing, step by step:** expand a leading `~` or `~/` with the home folder; join a relative path to the current folder (call paths only: a rule pattern starting with `*` is never joined and gets no leading `/`, so `*/.env` stays `*/.env` with 5 fixed characters); split on `/`; drop empty parts and `.`; `..` removes the part before it (never above `/`); join with `/`; NFC; lower-case. An empty path, or one starting with `~` followed by a name (`~bob/x`), denies.
 - **Invariants:**
   - **1 (no LLM):** plain code; the tests prove the same input gives the same answer.
   - **2 (fail closed):** bad YAML, a bad rule, bad input, an empty call or a thrown error all deny. Tests cover each.
-  - **3 (precedence):** implemented exactly as now written in AGENTS.md (updated at approval: strictest locked wins; fixed characters counted as written); every rung, tie and lock has a test.
+  - **3 (precedence):** implemented exactly as now written in AGENTS.md (updated at approval: strictest locked wins; fixed characters counted on the normalized form, changed after review); every rung, tie and lock has a test.
   - **5 (no secret written down):** reasons and errors never echo the command, path or YAML values. A test feeds a fake, clearly marked secret through the command, the path and a bad YAML value, and checks it is absent from every reason.
   - **7 (strictest wins):** the combine step; the engine trusts the parser to have split everything (see Ways around it).
   - **10 (explained):** every answer has a rule id or a reason saying why there is none.
@@ -252,6 +255,8 @@ type Decision = {
   - `$HOME`, `$(...)`, backticks: the parser must expand what it can and mark what it cannot; a command it cannot read denies (invariant 2), before the engine runs.
   - Folder rules miss the folder itself: `~/.ssh/*` does not match a `Grep` or `Glob` whose path is `~/.ssh`. Write a second rule for the folder (`path: "~/.ssh"`).
   - Symlinks: `ln -s .env notes.txt`, then `Read notes.txt`. The engine cannot see this. The hook plan must resolve real paths before calling the engine.
+  - Firmlinks: `/System/Volumes/Data/Users/...` names the same file as `/Users/...` (checked on this Mac, macOS 27.0.1: same inode for `/Users` and the home folder). The engine answers none for `/System/Volumes/Data/Users/dev/.ssh/config` against a `~/.ssh/*` deny. `fs.realpathSync.native` keeps the prefix, so the hook must also strip `/System/Volumes/Data` from a resolved path.
+  - Case folding beyond `toLowerCase`: `~/.ſsh` (long s, U+017F) opens `~/.ssh` (checked on this Mac with scratch files: same inode, same contents; the Kelvin sign K, U+212A, folds to `k` too). The engine answers none for `~/.ſsh/config` against a `~/.ssh/*` deny. `fs.realpathSync.native` returns the on-disk spelling (`.ssh`), and the plain JS `fs.realpathSync` does not, so the hook must use the native one.
   - "No decision" prompts only if Claude Code would prompt. In a bypass permission mode, or with its own allow rules, the call may just run. Users who want a hard stop must write a deny rule.
   - Editing the rules file itself: still an open decision in AGENTS.md; not solved here.
 - **Trade-offs:**
@@ -290,11 +295,12 @@ No other new package. Tests use Vitest from plan 01.
 - [x] 3. `src/paths.ts`: path normalizing. (check: `./.env`, `a/../.env`, `//x//.env`, `~/x`, `../../../..`, trailing `/`, `.ENV`, NFC versus NFD, `~bob`, empty → all as the table above; the pattern `*/.env` stays `*/.env` and matches `/users/dev/projects/app/.env`)
 - [x] 4. `src/schema.ts` + `src/load.ts`: `loadRules` with line numbers. (check: tests for each bad-YAML kind, unknown key, duplicate id, `command` on Read, `path` on Bash, relative rule path, `*/../x`, pattern of only `*`, empty file, `rules: []`)
 - [x] 5. `src/decide.ts`: parts, winner, combine, reasons. (check: the 8 table rows and the two-locked cases as tests, word for word)
-- [x] 6. Ladder tests: exact > pattern > whole tool; pattern versus pattern by fixed characters; ties deny > ask > allow; same answer reports the first rule; locked beats a more specific unlocked; two locked rules: strictest wins even against an exact locked allow; lock only applies to its own command; the same rules with a short and a long home folder give the same answer. (check: each test fails if its rule of the ladder is swapped)
+- [x] 6. Ladder tests: exact > pattern > whole tool; pattern versus pattern by fixed characters; ties deny > ask > allow; same answer reports the first rule; locked beats a more specific unlocked; two locked rules: strictest wins even against an exact locked allow; lock only applies to its own command; a `~` rule and the same file written out in full count the same (changed after review). (check: each test fails if its rule of the ladder is swapped)
 - [x] 7. Rule-type pairs: for Bash commands, file paths and whole tools, one dangerous case and one harmless look-alike each (`rm -rf ~` / `echo "rm -rf ~"`; `.env` / `.env.example`; `WebFetch` / a tool named `WebFetcher`). Plus the spellings from "Ways around it", recorded as caught or not caught. (check: tests pass)
 - [x] 8. Fail-closed and secret tests: invalid rules, invalid input, empty call, thrown error, and a fake marked secret absent from every reason. (check: tests pass)
 - [x] 9. Time: a Vitest bench, or a script in the scratchpad, for `loadRules` + `decide` on 50 rules and a 5-command call. (check: number reported in Result, not guessed)
 - [x] 10. `src/index.ts` exports `loadRules`, `decide` and the types, and keeps `version()`, which the cli uses today (`packages/cli/src/index.ts`). (check: `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build` all pass)
+- [x] 11. After review: count fixed characters on the normalized pattern; case-only tool name mistakes are load errors; firmlink and long-s items added to Ways around it. (check: new tests fail with the old count or without the case check)
 
 ## Files
 
@@ -308,7 +314,8 @@ No other new package. Tests use Vitest from plan 01.
 - WHEN no rule matches a part, CHECKPOST SHALL answer none for it, with a reason saying Claude Code's own prompt decides.
 - WHEN several locked rules match one part, CHECKPOST SHALL pick the strictest (deny > ask > allow), then the first in the file, whatever their rung.
 - WHEN several rules match one part and none is locked, CHECKPOST SHALL pick by: exact > pattern > whole tool, then more fixed characters, then deny > ask > allow, then file order.
-- WHEN the same rules file is used with a short and a long home folder name, CHECKPOST SHALL give the same answer, because fixed characters are counted before `~` is expanded.
+- WHEN two rules name the same file or command, one with `~` and one written out in full, CHECKPOST SHALL count their fixed characters the same, after `~` is expanded, so an unlocked deny is not beaten by an equal allow.
+- WHEN a rule's tool differs from a known Claude Code tool only in letter case, CHECKPOST SHALL report a load error that names the right spelling.
 - WHEN a Bash call has several commands, CHECKPOST SHALL answer the strictest of deny > ask > none > allow.
 - WHEN a Bash call has no commands or an empty command, CHECKPOST SHALL deny.
 - WHEN a command's program is written in another case (`RM -rf ~`), CHECKPOST SHALL match it like the lower-case rule; WHEN the program name contains whitespace, CHECKPOST SHALL deny.
@@ -335,7 +342,7 @@ pnpm vitest run --project engine --reporter verbose   # every case listed by nam
 - **No wildcard tool names yet** (`mcp__github__*`). They need a place on the ladder first.
 - **The ladder's trap (row 7)** is by design; it makes `locked` important. Worth a line in the user docs later.
 - **The engine is only as good as the parser's split.** Wrappers, redirects, variables and file arguments are listed above as the parser plan's job.
-- **Fixed characters are counted as written,** so `~/x*` (3) counts less than the same folder written out in full. That is the price of every Mac giving the same answer.
+- **Fixed characters are counted on the normalized form,** so a `~` rule against a `*`-first rule can depend on the home folder's length (`~/app/*` is 7 under `/u`, 33 under a long home; `*/app/.env` is 9). Lock a rule that must hold on every Mac.
 - **Case-insensitive paths** are right for the default macOS disk, slightly broad for a case-sensitive one.
 - **NotebookEdit's input field** is not documented; the hook plan must check it before mapping it to a file part.
 - **`yaml` has no provenance record.** If that matters to you, the alternative is pinning the exact version and reviewing its diff on each update.
@@ -345,8 +352,8 @@ pnpm vitest run --project engine --reporter verbose   # every case listed by nam
 
 - `packages/engine` exports `loadRules(text)` and `decide(call, rules, { cwd, home })`, plus the types, and keeps `version()`. Nothing calls them yet.
 - Files: `src/match.ts` (the `*` loop), `src/paths.ts` (normalizing), `src/schema.ts` (types and valibot schemas), `src/load.ts`, `src/decide.ts`, with tests next to each, and `src/decide.crash.test.ts` (a broken matcher, in its own file).
-- Tests: 102 in the repo, 100 in the engine. The 8 example calls and the two-locked cases are tests, word for word. Two locked rules give the strictest answer; fixed characters are counted as written, tested with homes `/u` and `/Users/averyveryverylongname`.
-- Mutation check: each precedence rule was undone on purpose, one at a time (locked uses the ladder, fixed characters counted after `~`, lock ignored, rungs swapped, fewer fixed characters wins, tie order flipped, tie keeps the last rule, allow beats none, ask beats deny, no case folding, no whitespace check). Every one made at least one test fail.
+- Tests: 102 in the repo, 100 in the engine. The 8 example calls and the two-locked cases are tests, word for word. Two locked rules give the strictest answer. After the review: fixed characters are counted on the normalized form (tests: `~/.ssh/*` deny against `/Users/dev/*` allow, `~/x` against `/Users/dev/x`, `rm -rf ~` against `rm -rf /Users/dev`, all deny; homes `/u` and `/Users/averyveryverylongname` now differ, as documented), and case-only tool name mistakes are load errors. 106 engine tests.
+- Mutation check: each precedence rule was undone on purpose, one at a time (locked uses the ladder, fixed characters counted after `~`, lock ignored, rungs swapped, fewer fixed characters wins, tie order flipped, tie keeps the last rule, allow beats none, ask beats deny, no case folding, no whitespace check). Every one made at least one test fail. After the review: counting as written again fails 5 tests; skipping the tool-name case check fails 1.
 - Time on this Mac (Node 24.17.0, built `dist`, 50 rules, 5-command call): importing the engine 12.7 ms, the first `loadRules` + `decide` in a fresh process 7.8 ms (10-run averages); warm, 1.05 ms per call (2 000 calls). A whole cold run was 70.1 ms against 43.5 ms for an empty `node`, so about 27 ms added per hook call today.
 - Dependencies added: `yaml` 2.9.1, `valibot` 1.6.0 (pinned exactly). `pnpm install` passed the supply-chain checks; no install script.
 
@@ -356,4 +363,5 @@ pnpm vitest run --project engine --reporter verbose   # every case listed by nam
 - valibot reports a missing key and an unknown key both as key issues; only `expected: 'never'` marks an unknown key. It also accepts a YAML list where a map is expected and then reports the missing keys.
 - An alias with no anchor is not a parse error in `yaml`; it throws only when converting to plain data, so that step needs its own catch.
 - Lower-casing a pattern's "first word" breaks patterns like `git*-D*`, whose first word runs into the arguments. Folding case by position in the call's text works for both exact rules and patterns.
+- Counting "as written" to keep every Mac the same let a short `~` rule lose to the same file written out in full. Specificity has to be measured on the text that is actually matched.
 - Most of the ~27 ms is starting up: import plus a cold first call. Bundling, or caching the parsed rules, are options for the first hook plan.

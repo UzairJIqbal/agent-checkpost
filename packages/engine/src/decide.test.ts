@@ -192,13 +192,47 @@ describe('the ladder, unlocked', () => {
   });
 });
 
-describe('fixed characters are counted as written, so every Mac agrees', () => {
-  // As written: `~/app/*` has 6, `*/app/.env` has 9, so the deny wins.
-  // Counted after `~` expands, the long home would make the allow win.
-  const rs = file(rule('app', 'Read', 'path: "~/app/*"', 'allow'), rule('env', 'Read', 'path: "*/app/.env"', 'deny'));
+describe('fixed characters are counted after ~ is expanded', () => {
+  // home is /Users/dev, so ~/… and /Users/dev/… name the same file and count the same.
+  it('an unlocked deny on ~/.ssh/* beats an allow on /Users/dev/*', () => {
+    const rs = file(rule('home', 'Read', 'path: "/Users/dev/*"', 'allow'), rule('ssh', 'Read', 'path: "~/.ssh/*"', 'deny'));
+    expect(decide(read('~/.ssh/config'), rs, where)).toMatchObject({ decision: 'deny', rule: 'ssh' });
+    expect(decide(read('/Users/dev/.ssh/config'), rs, where)).toMatchObject({ decision: 'deny', rule: 'ssh' });
+    expect(decide(read('/Users/dev/notes.md'), rs, where)).toMatchObject({ decision: 'allow', rule: 'home' });
+  });
 
-  it.each(['/u', '/Users/averyveryverylongname'])('home %s', (home) => {
-    expect(decide(read('~/app/.env'), rs, { cwd: home, home })).toMatchObject({ decision: 'deny', rule: 'env' });
+  it('a deny on ~/x ties with an allow on /Users/dev/x, and the deny wins', () => {
+    const rs = file(rule('full', 'Read', 'path: "/Users/dev/x"', 'allow'), rule('short', 'Read', 'path: "~/x"', 'deny'));
+    expect(decide(read('/Users/dev/x'), rs, where)).toMatchObject({ decision: 'deny', rule: 'short' });
+    expect(decide(read('~/x'), rs, where)).toMatchObject({ decision: 'deny', rule: 'short' });
+  });
+
+  it('"rm -rf ~" ties with "rm -rf /Users/dev", and the deny wins', () => {
+    const rs = file(rule('full', 'Bash', 'command: "rm -rf /Users/dev"', 'allow'), rule('short', 'Bash', 'command: "rm -rf ~"', 'deny'));
+    expect(decide(bash(['rm', '-rf', '~']), rs, where)).toMatchObject({ decision: 'deny', rule: 'short' });
+    expect(decide(bash(['rm', '-rf', '/Users/dev']), rs, where)).toMatchObject({ decision: 'deny', rule: 'short' });
+  });
+
+  it('the same holds for command patterns: "rm -rf ~/*" against "rm -rf /Users/dev/*"', () => {
+    const rs = file(rule('full', 'Bash', 'command: "rm -rf /Users/dev/*"', 'allow'), rule('short', 'Bash', 'command: "rm -rf ~/*"', 'deny'));
+    expect(decide(bash(['rm', '-rf', '~/old']), rs, where)).toMatchObject({ decision: 'deny', rule: 'short' });
+  });
+
+  // The trade-off: a `~` rule against a `*`-first rule now depends on the home
+  // folder's length. `~/app/*` is 7 under /u and 33 under the long home; `*/app/.env` is 9.
+  describe('a ~ rule against a *-first rule follows the home folder length', () => {
+    const rs = file(rule('app', 'Read', 'path: "~/app/*"', 'allow'), rule('env', 'Read', 'path: "*/app/.env"', 'deny'));
+
+    it('short home /u: the deny has more fixed characters', () => {
+      expect(decide(read('~/app/.env'), rs, { cwd: '/u', home: '/u' })).toMatchObject({ decision: 'deny', rule: 'env' });
+    });
+
+    it('long home: the allow has more fixed characters; lock the deny to make it hold everywhere', () => {
+      const home = '/Users/averyveryverylongname';
+      expect(decide(read('~/app/.env'), rs, { cwd: home, home })).toMatchObject({ decision: 'allow', rule: 'app' });
+      const locked = file(rule('app', 'Read', 'path: "~/app/*"', 'allow'), rule('env', 'Read', 'path: "*/app/.env"', 'deny', true));
+      expect(decide(read('~/app/.env'), locked, { cwd: home, home })).toMatchObject({ decision: 'deny', rule: 'env' });
+    });
   });
 });
 

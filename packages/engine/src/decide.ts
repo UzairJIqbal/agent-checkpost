@@ -6,7 +6,7 @@
 // Reasons never quote the command or the path, which could hold a secret
 // (invariant 5): they name the part, the rule id and the rule's own reason.
 import * as v from 'valibot';
-import { matches } from './match.js';
+import { fixedChars, matches } from './match.js';
 import { normalizeCallPath, normalizeFolder, normalizeRulePath } from './paths.js';
 import {
   BASH,
@@ -25,6 +25,12 @@ export type Decision = { decision: Outcome; rule: string | null; reason: string;
 
 /** One part, decided, with the words for its reason. */
 type Decided = Part & { reason: string };
+
+/**
+ * A rule that matches, with its fixed characters counted on the normalized
+ * pattern (after `~` is expanded), so two spellings of one file count the same.
+ */
+type Candidate = { rule: Rule; fixed: number };
 
 const FAILED = 'The rules engine failed, so this call is blocked.';
 
@@ -80,12 +86,12 @@ function decideUnsafe(rawCall: unknown, rules: LoadedRules, rawWhere: unknown): 
     const label = `this ${call.tool} call`;
     const path = normalizeCallPath(call.path, cwd, home);
     if (!path.ok) return combine([{ decision: 'deny', rule: null, reason: `${capital(label)} ${path.why}, so it is blocked.` }], 1);
-    const found = pick(rules.rules.filter((rule) => ruleMatchesFile(rule, call.tool, path.path, home)));
+    const found = pick(rules.rules.flatMap((rule) => fileCandidate(rule, call.tool, path.path, home)));
     return combine([explain(found, label)], 1);
   }
 
   const label = `this ${call.tool} call`;
-  const found = pick(rules.rules.filter((rule) => rule.target.kind === 'tool' && rule.tools.includes(call.tool)));
+  const found = pick(rules.rules.filter((rule) => rule.target.kind === 'tool' && rule.tools.includes(call.tool)).map((rule) => ({ rule, fixed: 0 })));
   return combine([explain(found, label)], 1);
 }
 
@@ -112,17 +118,17 @@ function decideCommand(words: string[], rules: Rule[], home: string, label: stri
   const programLength = expanded[0]?.length ?? 0;
 
   const found = pick(
-    rules.filter((rule) => {
-      if (!rule.tools.includes(BASH)) return false;
-      if (rule.target.kind === 'tool') return true;
-      if (rule.target.kind !== 'command') return false;
+    rules.flatMap((rule): Candidate[] => {
+      if (!rule.tools.includes(BASH)) return [];
+      if (rule.target.kind === 'tool') return [{ rule, fixed: 0 }];
+      if (rule.target.kind !== 'command') return [];
       const pattern = rule.target.text
         .split(' ')
         .map((word) => expandWord(word, home))
         .join(' ')
         .normalize('NFC');
       // The program name compares ignoring case: macOS runs `RM` as `rm`.
-      return matches(pattern, text, programLength);
+      return matches(pattern, text, programLength) ? [{ rule, fixed: fixedChars(pattern) }] : [];
     }),
   );
   return explain(found, label);
@@ -130,11 +136,12 @@ function decideCommand(words: string[], rules: Rule[], home: string, label: stri
 
 // ---- One file ------------------------------------------------------------
 
-function ruleMatchesFile(rule: Rule, tool: string, path: string, home: string): boolean {
-  if (!rule.tools.includes(tool)) return false;
-  if (rule.target.kind === 'tool') return true;
-  if (rule.target.kind !== 'path') return false;
-  return matches(normalizeRulePath(rule.target.text, home), path);
+function fileCandidate(rule: Rule, tool: string, path: string, home: string): Candidate[] {
+  if (!rule.tools.includes(tool)) return [];
+  if (rule.target.kind === 'tool') return [{ rule, fixed: 0 }];
+  if (rule.target.kind !== 'path') return [];
+  const pattern = normalizeRulePath(rule.target.text, home);
+  return matches(pattern, path) ? [{ rule, fixed: fixedChars(pattern) }] : [];
 }
 
 // ---- Picking the winner --------------------------------------------------
@@ -145,23 +152,23 @@ const RUNG: Record<Rule['rung'], number> = { tool: 0, pattern: 1, exact: 2 };
 /**
  * The rule that decides one part. `matching` is in file order.
  * Locked rules: the strictest wins, with no ladder, so a locked deny never loses.
- * Otherwise the ladder: rung, then fixed characters, then deny > ask > allow.
+ * Otherwise the ladder: rung, then fixed characters (normalized), then deny > ask > allow.
  * Equal in every way: the first in the file.
  */
-export function pick(matching: Rule[]): Rule | null {
-  const locked = matching.filter((rule) => rule.locked);
+function pick(matching: Candidate[]): Rule | null {
+  const locked = matching.filter(({ rule }) => rule.locked).map(({ rule }) => rule);
   if (locked.length > 0) {
     return locked.reduce((best, rule) => (STRICT[rule.decision] > STRICT[best.decision] ? rule : best));
   }
-  let best: Rule | null = null;
-  for (const rule of matching) if (best === null || beats(rule, best)) best = rule;
-  return best;
+  let best: Candidate | null = null;
+  for (const candidate of matching) if (best === null || beats(candidate, best)) best = candidate;
+  return best?.rule ?? null;
 }
 
-function beats(a: Rule, b: Rule): boolean {
-  if (RUNG[a.rung] !== RUNG[b.rung]) return RUNG[a.rung] > RUNG[b.rung];
+function beats(a: Candidate, b: Candidate): boolean {
+  if (RUNG[a.rule.rung] !== RUNG[b.rule.rung]) return RUNG[a.rule.rung] > RUNG[b.rule.rung];
   if (a.fixed !== b.fixed) return a.fixed > b.fixed;
-  return STRICT[a.decision] > STRICT[b.decision];
+  return STRICT[a.rule.decision] > STRICT[b.rule.decision];
 }
 
 // ---- Reasons and the whole call ------------------------------------------

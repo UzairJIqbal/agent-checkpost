@@ -43,7 +43,7 @@ function same(a: string, b: string, ignoreCase: boolean): boolean {
   return a === b || (ignoreCase && a.toLowerCase() === b.toLowerCase());
 }
 
-/** Characters that are not `*`, counted as written. More means more specific. */
+/** Characters that are not `*`. More means more specific. The engine counts them on the normalized pattern. */
 export function fixedChars(pattern: string): number {
   let count = 0;
   for (const char of pattern) if (char !== '*') count += 1;

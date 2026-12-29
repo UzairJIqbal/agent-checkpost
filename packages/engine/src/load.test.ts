@@ -11,7 +11,7 @@ function problems(text: string): Problem[] {
 const head = 'version: 1\nrules:\n';
 
 describe('loadRules: valid files', () => {
-  it('loads the sample rules with rung and fixed characters counted as written', () => {
+  it('loads the sample rules with their rung', () => {
     const loaded = loadRules(`${head}  - id: git-any
     tool: Bash
     command: "git *"
@@ -35,11 +35,11 @@ describe('loadRules: valid files', () => {
 `);
     expect(loaded.ok).toBe(true);
     if (!loaded.ok) return;
-    expect(loaded.rules.map((rule) => [rule.id, rule.rung, rule.fixed, rule.locked, rule.line])).toEqual([
-      ['git-any', 'pattern', 4, false, 3],
-      ['project-files', 'pattern', 15, false, 8],
-      ['git-status', 'exact', 10, true, 13],
-      ['web', 'tool', 0, false, 19],
+    expect(loaded.rules.map((rule) => [rule.id, rule.rung, rule.locked, rule.line])).toEqual([
+      ['git-any', 'pattern', false, 3],
+      ['project-files', 'pattern', false, 8],
+      ['git-status', 'exact', true, 13],
+      ['web', 'tool', false, 19],
     ]);
     expect(loaded.rules[1]?.tools).toEqual(['Read', 'Edit']);
   });
@@ -111,6 +111,20 @@ describe('loadRules: schema errors name the line and rule', () => {
   it('a duplicate id', () => {
     const text = `${head}  - id: a\n    tool: Bash\n    decision: deny\n    reason: x\n  - id: a\n    tool: Read\n    decision: deny\n    reason: x\n`;
     expect(problems(text)).toEqual([{ line: 7, rule: 'a', message: 'id is already used by the rule on line 3' }]);
+  });
+
+  it('a tool name wrong only in letter case names the right spelling', () => {
+    const at = (tool: string): Problem | undefined => problems(`${head}  - id: a\n    tool: ${tool}\n    decision: deny\n    reason: x\n`)[0];
+    expect(at('bash')).toMatchObject({ line: 4, rule: 'a', message: "tool names are case-sensitive: write 'Bash'" });
+    expect(at('webfetch')?.message).toBe("tool names are case-sensitive: write 'WebFetch'");
+    expect(at('read')?.message).toBe("tool names are case-sensitive: write 'Read'");
+    expect(at('[Read, GREP]')?.message).toBe("tool names are case-sensitive: write 'Grep'");
+  });
+
+  it('exact tool names and unknown names (MCP tools) still load', () => {
+    for (const tool of ['Bash', 'WebFetch', 'Read', 'mcp__github__create_issue', 'MyTool']) {
+      expect(loadRules(`${head}  - id: a\n    tool: ${tool}\n    decision: deny\n    reason: x\n`).ok).toBe(true);
+    }
   });
 
   it('command only with Bash, path only with file tools, never both', () => {

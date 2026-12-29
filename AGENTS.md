@@ -63,7 +63,7 @@ Safety rests on these. Never break one without asking; every plan says which it 
 2. **Fail closed.** Any error (bad YAML, crash, timeout, a command we cannot parse) denies with a clear reason. A broken guard must not open the gate.
 3. **One order of precedence:** a locked rule wins; then the more specific rule; on a tie, deny > ask > allow. Specific means it identifies the call more exactly, not that it is more dangerous. Specific is a ladder, not points: exact match > pattern with `*` > whole tool; between two patterns, more fixed (non-`*`) characters wins.
    - **Locked against locked: the strictest wins** (deny > ask > allow), with no ladder, so a locked deny never loses.
-   - **Fixed characters are counted as written,** before `~` is expanded, so the same rules give the same answer on every Mac.
+   - **Fixed characters are counted on the normalized form,** after `~` is expanded, so `~/x` and `/Users/dev/x` name the same file and count the same. The cost: a `~` rule against a `*`-first rule can depend on the home folder's length; lock a rule that must hold everywhere.
    - **No rule matches: no decision.** We stay silent, log it, and Claude Code's own permission prompt applies.
 4. **Nothing leaves the machine.** Our code makes no network calls. Any local server listens on 127.0.0.1 only.
 5. **A real secret is never written down:** not in logs, reasons, errors, SQLite, test fixtures, or the command text handed back to Claude Code.
@@ -111,6 +111,9 @@ If a design image is attached, match its layout, spacing, colors and copy, and l
 - **A string inside `bash -c "..."` is plain text to the parser.** Parse it again.
 - **`AGENTS.md` is ignored if a `CLAUDE.md` exists** here or in a folder above. Do not create one unless it imports this file.
 - **pnpm 12.11+ links dependency skills into `.claude/skills`.** On upgrade, add `skills: { dirs: [] }` to `pnpm-workspace.yaml` (12.9 rejects the key).
+- **valibot and yaml error messages quote input values.** Map them to our own text by code; never forward a library message.
+- **Startup is most of the engine's cost** (about 27 ms cold against 1 ms warm). Keep imports small in the hook.
+- **Tool names are case-sensitive.** A rule on `bash` would never match, so a case-only mistake is a load error.
 - **Tests read workspace packages from source** via the `source` export condition, set in `ssr.resolve.conditions` with Vite's defaults listed again. Builds use `dist/`.
 
 ## How we build features

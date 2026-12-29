@@ -7,6 +7,7 @@ import { fixedChars, hasStar } from './match.js';
 import { checkRulePath } from './paths.js';
 import {
   BASH,
+  caseMistake,
   fileSchema,
   ID_FORMAT,
   isFileTool,
@@ -87,6 +88,12 @@ function load(text: string): LoadedRules {
     if (earlier !== undefined) problem('id', `id is already used by the rule on line ${String(earlier ?? '?')}`);
     else firstLineOfId.set(rule.id, where([...base, 'id']));
 
+    for (const tool of tools) {
+      const known = caseMistake(tool);
+      // Only our own constant is named, never the value as written.
+      if (known !== null) problem('tool', `tool names are case-sensitive: write '${known}'`);
+    }
+
     let target: Rule['target'] = { kind: 'tool' };
     if (rule.command !== undefined && rule.path !== undefined) {
       problem('path', 'a rule has command or path, not both');
@@ -107,7 +114,6 @@ function load(text: string): LoadedRules {
       tools,
       target,
       rung: target.kind === 'tool' ? 'tool' : hasStar(written) ? 'pattern' : 'exact',
-      fixed: fixedChars(written), // as written, before `~` is expanded: same answer on every Mac
       decision: rule.decision,
       locked: rule.locked ?? false,
       reason: rule.reason.trim(),

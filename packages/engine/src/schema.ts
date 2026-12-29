@@ -7,6 +7,29 @@ import * as v from 'valibot';
 export const FILE_TOOLS = ['Read', 'Write', 'Edit', 'NotebookEdit', 'Glob', 'Grep'] as const;
 export const BASH = 'Bash';
 
+/**
+ * Claude Code's built-in tool names, from https://code.claude.com/docs/en/tools-reference.
+ * Tool names are compared exactly, so a rule on `bash` would never match a Bash
+ * call. A name that differs from one of these only in letter case is a load error.
+ */
+export const KNOWN_TOOLS = [
+  'Agent', 'Artifact', 'AskUserQuestion', 'Bash', 'CodeHost', 'CronCreate', 'CronDelete', 'CronList',
+  'Edit', 'EndConversation', 'EnterPlanMode', 'EnterWorktree', 'ExitPlanMode', 'ExitWorktree', 'Glob',
+  'Grep', 'ListAgents', 'ListConnectors', 'ListMcpResourcesTool', 'ListPlugins', 'ListSkills', 'LSP',
+  'McpEvents', 'Monitor', 'NotebookEdit', 'PowerShell', 'propose_skills', 'PushNotification', 'Read',
+  'ReadMcpResourceTool', 'ReadNotifications', 'RemoteTrigger', 'REPL', 'ReportFindings', 'ScheduleWakeup',
+  'SearchMcpRegistry', 'SearchPlugins', 'SearchSkills', 'SendMessage', 'SendUserFile', 'ShareOnboardingGuide',
+  'Skill', 'SubagentHandback', 'SuggestConnectors', 'SuggestPluginInstall', 'SuggestSkills', 'TaskCreate',
+  'TaskGet', 'TaskList', 'TaskStop', 'TaskUpdate', 'TodoWrite', 'ToolSearch', 'WaitForMcpServers',
+  'WebFetch', 'WebSearch', 'Workflow', 'Write',
+] as const;
+
+/** The known spelling of a tool name that is wrong only in letter case, or null. */
+export function caseMistake(tool: string): string | null {
+  if ((KNOWN_TOOLS as readonly string[]).includes(tool)) return null;
+  return KNOWN_TOOLS.find((known) => known.toLowerCase() === tool.toLowerCase()) ?? null;
+}
+
 export type Answer = 'allow' | 'ask' | 'deny';
 export type Outcome = Answer | 'none';
 
@@ -18,8 +41,6 @@ export type Rule = {
   target: { kind: 'command'; text: string } | { kind: 'path'; text: string } | { kind: 'tool' };
   /** The ladder step: exact (top), pattern with `*`, whole tool (bottom). */
   rung: 'exact' | 'pattern' | 'tool';
-  /** Characters that are not `*`, counted as written, before `~` is expanded. */
-  fixed: number;
   decision: Answer;
   locked: boolean;
   reason: string;
