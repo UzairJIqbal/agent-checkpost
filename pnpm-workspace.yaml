@@ -1,0 +1,12 @@
+packages:
+  - 'packages/*'
+
+# Supply-chain safety. See prompts/01-project-setup.md.
+# Refuse versions published less than a day ago (pnpm default, kept on purpose).
+minimumReleaseAge: 1440
+# Fail if a package loses the proof of origin its earlier versions had.
+trustPolicy: no-downgrade
+# Install scripts stay blocked unless a package is listed here after review.
+strictDepBuilds: true
+# pnpm 12.9 does not link agent skills from dependencies. pnpm 12.11+ does,
+# into .claude/skills: add `skills: { dirs: [] }` here when upgrading.

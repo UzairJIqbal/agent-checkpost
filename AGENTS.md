@@ -19,7 +19,7 @@ Not decided yet. The dashboard gets its own look in its own plan. Voice: short, 
 
 ## Commands
 
-Nothing is built yet. Plan 01 creates these; update this list if a name changes.
+Run from the root. Update this list if a name changes.
 
 ```bash
 pnpm install
@@ -27,6 +27,7 @@ pnpm lint
 pnpm typecheck
 pnpm test          # Vitest, all packages
 pnpm build
+pnpm --filter @agent-checkpost/dashboard dev   # 127.0.0.1:5173 only
 ```
 
 ## Docs first
@@ -78,6 +79,7 @@ Not settled. Do not pick one silently: ask the owner when a plan needs it, then 
 - Where the rules file lives, and whether a project's own file may loosen the user's rules. A cloned repo could ship a file that allows everything.
 - How to stop the agent from editing the rules file, the log or our hook entry.
 - Which SQLite library. `node:sqlite` needs no install but was still a release candidate in Node 26.13.
+- How the engine ships. The published cli depends on `@agent-checkpost/engine`, so before release we either bundle the engine into the cli or publish it too.
 
 ## Cost safety
 
@@ -86,7 +88,7 @@ Not settled. Do not pick one silently: ask the owner when a plan needs it, then 
 
 ## Rules
 
-- TypeScript strict. Validate every outside input with a schema: hook JSON, YAML, transcripts, files being scanned.
+- TypeScript 6.0, strict. It stays below 7 until typescript-eslint supports 7 (it needs `<6.1`). Validate every outside input with a schema: hook JSON, YAML, transcripts, files being scanned.
 - Test secrets are fake and clearly marked. Never read the owner's real `.env`, Keychain items or transcripts in a test.
 - Secret patterns copied from Gitleaks or Betterleaks keep their license notice and a README credit.
 - Every engine rule has a test for the dangerous case and one for a harmless look-alike (`rm -rf ~` and `echo "rm -rf ~"`).
@@ -106,6 +108,8 @@ If a design image is attached, match its layout, spacing, colors and copy, and l
 - **`PostToolUse` can replace output with `updatedToolOutput`,** but that changes only what the model sees; the tool has already run.
 - **A string inside `bash -c "..."` is plain text to the parser.** Parse it again.
 - **`AGENTS.md` is ignored if a `CLAUDE.md` exists** here or in a folder above. Do not create one unless it imports this file.
+- **pnpm 12.11+ links dependency skills into `.claude/skills`.** On upgrade, add `skills: { dirs: [] }` to `pnpm-workspace.yaml` (12.9 rejects the key).
+- **Tests read workspace packages from source** via the `source` export condition, set in `ssr.resolve.conditions` with Vite's defaults listed again. Builds use `dist/`.
 
 ## How we build features
 
