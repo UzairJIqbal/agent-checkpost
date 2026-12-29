@@ -18,7 +18,7 @@ describe('the list of known syntax', () => {
   it('a kind of syntax that is not on the list denies, wherever it sits', () => {
     const lines = ['a && b', 'a | b', '(a)', '{ a; }', 'for i in a; do b; done', 'a > b', 'x=$(a)', 'cat <(a)', 'a <<E\nb\nE'];
     for (const line of lines) {
-      const tree = readTree(parser, line);
+      const { tree } = readTree(parser, line);
       const types = new Set(tree.rootNode.descendantsOfType([...KNOWN_TYPES]).map((node) => node.type));
       tree.delete();
       // A heredoc's inner pieces are read as text later, so they are not checked here.

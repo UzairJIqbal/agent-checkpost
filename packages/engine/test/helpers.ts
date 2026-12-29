@@ -19,5 +19,19 @@ export const show = (word: Word): string => word.map((piece) => piece ?? '¿').j
 export function commands(line: string, start?: Partial<Start>): string[] {
   const call = parse(line, start);
   if (call.problem !== undefined) return [`problem: ${call.problem}`];
-  return call.commands.map(({ forms }) => [...(forms[0]?.assign ?? []), ...(forms[0]?.words ?? [])].map(show).join('|'));
+  return call.commands.map(({ forms }) => form(forms[0]));
+}
+
+/** Every form of every command. */
+export function forms(line: string, start?: Partial<Start>): string[][] {
+  return parse(line, start).commands.map((command) => command.forms.map(form));
+}
+
+/** Every file, as `Read /path` or `Write /path`. */
+export function files(line: string, start?: Partial<Start>): string[] {
+  return parse(line, start).files.map(({ access, path }) => `${access} ${show(path)}`);
+}
+
+function form(one: { assign: Word[]; words: Word[] } | undefined): string {
+  return [...(one?.assign ?? []), ...(one?.words ?? [])].map(show).join('|');
 }

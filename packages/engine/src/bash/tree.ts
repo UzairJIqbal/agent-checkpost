@@ -32,42 +32,97 @@ export const KNOWN_TYPES: ReadonlySet<string> = new Set([
 // eslint-disable-next-line no-control-regex -- finding control characters is the point
 const CONTROL = /[\0-\x08\x0b-\x1f\x7f]/;
 
-/** Parse a line, or throw Unreadable. The caller must `delete()` the tree. */
-export function readTree(parser: Parser, line: string, known = KNOWN_TYPES): Tree {
+export type Reading = {
+  /** The caller must `delete()` it. */
+  tree: Tree;
+  /** The text the tree was built from. Positions in the tree count from here. */
+  source: string;
+  /** Places where the grammar dropped a lone `-` before a redirect: `python3 - <<EOF`. */
+  dashes: Set<number>;
+};
+
+/** Parse a line, or throw Unreadable. */
+export function readTree(parser: Parser, line: string, known = KNOWN_TYPES): Reading {
   if (line.length > MAX_LENGTH) throw new Unreadable('too-long');
   if (CONTROL.test(line)) throw new Unreadable('unsupported');
-  const tree = parseClean(parser, line, known);
-  const joined = line.includes('\\\n') ? joinLines(line, tree.rootNode) : line;
-  if (joined === line) return tree;
-  tree.delete();
+  const first = parseClean(parser, line, known);
+  const joined = first.source.includes('\\\n') ? joinLines(first.source, first.tree.rootNode) : first.source;
+  if (joined === first.source) return first;
+  first.tree.delete();
   return parseClean(parser, joined, known);
 }
 
-function parseClean(parser: Parser, line: string, known: ReadonlySet<string>): Tree {
-  const tree = parser.parse(line);
-  if (tree === null) throw new Unreadable('syntax');
+function parseClean(parser: Parser, line: string, known: ReadonlySet<string>): Reading {
+  let source = line;
+  let tree = parser.parse(source);
   try {
-    if (tree.rootNode.hasError) throw new Unreadable('syntax');
-    check(tree, line, known);
-    return tree;
+    // At most a few heredocs per line can need the correction; each pass fixes one.
+    for (let pass = 0; tree?.rootNode.hasError === true && pass < 4; pass += 1) {
+      const moved = moveHeredoc(source, tree.rootNode);
+      if (moved === null) break;
+      tree.delete();
+      source = moved.line;
+      tree = parser.parse(source);
+      // Proof that the moved text was a heredoc and not, say, part of a quoted text.
+      if (tree?.rootNode.descendantForIndex(moved.at, moved.at)?.parent?.type !== 'heredoc_redirect') throw new Unreadable('syntax');
+    }
+    if (tree === null || tree.rootNode.hasError) throw new Unreadable('syntax');
+    return { tree, source, dashes: check(tree, source, known) };
   } catch (error) {
-    tree.delete();
+    tree?.delete();
     throw error;
   }
 }
 
-/** Every node must be of a known kind, and no visible character may be missing from the tree. */
-function check(tree: Tree, line: string, known: ReadonlySet<string>): void {
+/**
+ * `cmd <<EOF 2>&1 | tail` is common, but the grammar cannot read a redirect
+ * between `<<EOF` and `|`. `cmd 2>&1 <<EOF | tail` means the same and parses.
+ */
+function moveHeredoc(line: string, root: Node): { line: string; at: number } | null {
+  for (const error of root.descendantsOfType('ERROR')) {
+    const redirect = error.parent;
+    const heredoc = redirect?.parent;
+    if (error.text !== '|' || redirect?.type !== 'file_redirect' || heredoc?.type !== 'heredoc_redirect') continue;
+    const start = heredoc.children.find((child) => child.type === 'heredoc_start');
+    if (start === undefined) continue;
+    const marker = line.slice(heredoc.startIndex, start.endIndex);
+    const between = line.slice(start.endIndex, error.startIndex);
+    const before = line.slice(0, heredoc.startIndex) + between + ' ';
+    return { line: before + marker + ' ' + line.slice(error.startIndex), at: before.length };
+  }
+  return null;
+}
+
+/**
+ * Every node must be of a known kind, and no visible character may be missing
+ * from the tree, except a lone `-`, whose places are returned.
+ */
+function check(tree: Tree, line: string, known: ReadonlySet<string>): Set<number> {
+  const dashes = new Set<number>();
   const cursor = tree.walk();
   try {
     let end = 0; // where the last token stopped
+    const gap = (to: number): void => {
+      const text = line.slice(end, to).replaceAll('\\\n', '  ');
+      if (/^\s+-\s+$/.test(text)) dashes.add(end + text.indexOf('-'));
+      else if (/[^ \t\n]/.test(text)) throw new Unreadable('unsupported');
+    };
     for (;;) {
       if (cursor.nodeIsNamed && !known.has(cursor.nodeType)) throw new Unreadable('unsupported');
+      // A heredoc body and a string are read from the source by walk.ts, which checks what is inside.
       if (cursor.nodeType !== 'heredoc_body' && cursor.gotoFirstChild()) continue;
-      // A heredoc body is read as text, so it is skipped here; `heredoc()` in walk.ts checks it.
-      if (/[^ \t\n]/.test(line.slice(end, cursor.startIndex).replaceAll('\\\n', ''))) throw new Unreadable('unsupported');
-      end = Math.max(end, cursor.endIndex);
-      while (!cursor.gotoNextSibling()) if (!cursor.gotoParent()) return;
+      if (cursor.nodeType === 'heredoc_body') {
+        // The tree starts a body at its first special piece, not at its first character.
+        end = Math.max(end, cursor.endIndex);
+      } else {
+        gap(cursor.startIndex);
+        end = Math.max(end, cursor.endIndex);
+      }
+      while (!cursor.gotoNextSibling()) {
+        if (cursor.gotoParent()) continue;
+        gap(line.length);
+        return dashes;
+      }
     }
   } finally {
     cursor.delete();

@@ -43,7 +43,7 @@ function parse(parser: Parser, line: string, { cwd, home, shell }: Start): BashC
       commands: walker.found.commands.map(({ forms }) => ({
         forms: forms.map(({ assign, words }) => ({ assign: assign.map(toWord), words: words.map(toWord) })),
       })),
-      files: [],
+      files: walker.found.files.map(({ access, path, from }) => ({ access, path: toWord(path), from })),
     };
   } catch (error) {
     if (error instanceof Unreadable) return refuse(error.problem);

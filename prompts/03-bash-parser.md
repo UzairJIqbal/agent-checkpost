@@ -226,6 +226,21 @@ These answers are worked out by hand from the design. Step 7 turns each row into
 | `=rm x`, `repeat 2 rm x`, `noglob rm x` (zsh) | a program named `=rm` or `repeat` | treat them as wrappers |
 | a carriage return in a word | dropped | deny control characters other than tab and newline |
 
+**More found while building,** none of them seen in the first round:
+
+| Trick or surprise | What the tree says | What we do |
+|---|---|---|
+| `python3 - <<EOF`, `git commit -F - <<EOF` | the lone `-` is missing from the tree | put it back; any other missing character denies |
+| `cmd <<EOF 2>&1 \| tail` | a syntax error, though it is common | move the redirect before the heredoc (same meaning) and parse again |
+| `[ a > .env ]` | a comparison | the shell writes `.env`: read it as a plain command |
+| backticks in a heredoc | plain text | find them ourselves and parse them |
+| backticks inside `${X%…}`, or `${X:-…}` in a string | plain text | deny |
+| `{ echo x } rm y; }`, `time { rm x; }` | `}` or `{` is an argument | deny |
+| `$"hi"`, `` {1..`rm x`} `` | two separate words | pieces that touch are one word |
+| `{fd}> f` | a word, then a redirect | deny |
+| a heredoc with an indented line that is only the end word | the heredoc has ended there | deny (the text must use another end word) |
+| `for PATH in /tmp/evil` | only a loop | also sent as `PATH=/tmp/evil` |
+
 **The plan 02 checklist:**
 
 - **Covered here:** wrappers and the program's folder, redirects, file arguments, `$HOME`, `$( )`, backticks, quoted `~`. Also `find -exec`, `env -S`, `trap` and alias text, which are parsed again.
@@ -279,7 +294,7 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 - [x] 1. Add both dependencies, the `allowBuilds` line, the copy step and the `./bash` entry point. Check: clean install and `pnpm build` pass; the fingerprint test passes; the main entry point does not import the parser.
 - [x] 2. Extend the call schema and `decide`: forms, files, unknown pieces, `problem`. Check: all plan 02 tests pass in the new shape; new tests for choices 1 and 2; `"~/x"` in quotes is not the home folder.
 - [x] 3. Parser core: loading, refusing errors and unlisted syntax, words, quotes, unknown pieces. Check: each word type has a test; every unlisted type denies.
-- [ ] 4. Splitting: all separators, subshells, substitutions, loops, functions, and the redirect and heredoc corrections. Check: each row of the first "Ways around it" table is a test.
+- [x] 4. Splitting: all separators, subshells, substitutions, loops, functions, and the redirect and heredoc corrections. Check: each row of the first "Ways around it" table is a test.
 - [ ] 5. Wrappers and text parsed again: `bash -c`, `eval`, `xargs`, `find -exec`, and the commit message case. Check: each has a dangerous case and a look-alike.
 - [ ] 6. Files and `cd`. Check: `cd .. && cat .env`, `cd x; cat .env`, `(cd x); cat .env`, `cd $X && cat .env`.
 - [ ] 7. The twelve examples, and the differential test: harmless lines that print a marker run in real zsh and bash in an empty temporary folder **[starts a process]**. Whenever the marker appears, the parser must have found that command, or the answer must be ask or deny. Check: passes in both shells.
