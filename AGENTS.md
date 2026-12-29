@@ -61,11 +61,15 @@ Safety rests on these. Never break one without asking; every plan says which it 
 
 1. **No LLM in the decision path.** The same call with the same rules always gives the same answer, so it can be tested and explained.
 2. **Fail closed.** Any error (bad YAML, crash, timeout, a command we cannot parse) denies with a clear reason. A broken guard must not open the gate.
-3. **One order of precedence:** a locked rule wins; then the more specific rule; on a tie, deny > ask > allow. Specific means it identifies the call more exactly, not that it is more dangerous.
+3. **One order of precedence:** a locked rule wins; then the more specific rule; on a tie, deny > ask > allow. Specific means it identifies the call more exactly, not that it is more dangerous. Specific is a ladder, not points: exact match > pattern with `*` > whole tool; between two patterns, more fixed (non-`*`) characters wins.
+   - **Locked against locked: the strictest wins** (deny > ask > allow), with no ladder, so a locked deny never loses.
+   - **Fixed characters are counted as written,** before `~` is expanded, so the same rules give the same answer on every Mac.
+   - **No rule matches: no decision.** We stay silent, log it, and Claude Code's own permission prompt applies.
 4. **Nothing leaves the machine.** Our code makes no network calls. Any local server listens on 127.0.0.1 only.
 5. **A real secret is never written down:** not in logs, reasons, errors, SQLite, test fixtures, or the command text handed back to Claude Code.
 6. **Redact before output leaves us.** A known secret value in tool output becomes `*****` before the model sees it, and before anything is logged.
-7. **Parse commands, never regex them.** Every command inside `&&`, `|`, `$( )` and `bash -c` is checked. The strictest answer wins for the whole call.
+7. **Parse commands, never regex them.** Every command inside `&&`, `|`, `$( )` and `bash -c` is checked. The strictest answer wins for the whole call: deny > ask > no decision > allow, so one allowed command never hides an unknown one.
+   - **The parser and hook plans must cover the checklist** in "Ways around it" in `prompts/02-decision-engine.md` (wrappers, redirects, file arguments, symlinks).
 8. **Never damage the user's setup.** Back up `settings.json` before writing, change only our entry, and make `init` safe to run twice.
 9. **Scanning only reads.** It never runs, installs or imports what it scans.
 10. **Every decision is recorded and explained:** the call, the answer, the rule that decided, and the reason.
@@ -74,8 +78,6 @@ Safety rests on these. Never break one without asking; every plan says which it 
 
 Not settled. Do not pick one silently: ask the owner when a plan needs it, then move the answer into the sections above.
 
-- No rule matches: allow, ask, deny, or stay silent so Claude Code's own permission prompt decides?
-- The points scale for "more specific".
 - Where the rules file lives, and whether a project's own file may loosen the user's rules. A cloned repo could ship a file that allows everything.
 - How to stop the agent from editing the rules file, the log or our hook entry.
 - Which SQLite library. `node:sqlite` needs no install but was still a release candidate in Node 26.13.

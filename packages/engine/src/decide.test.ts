@@ -1,0 +1,360 @@
+import { describe, expect, it } from 'vitest';
+import { decide } from './decide.js';
+import { loadRules } from './load.js';
+import type { LoadedRules, ToolCall, Where } from './schema.js';
+
+const where: Where = { cwd: '/Users/dev/Projects/app', home: '/Users/dev' };
+
+// The sample rules file from prompts/02-decision-engine.md.
+const SAMPLE = `version: 1
+rules:
+  - id: no-delete-home
+    tool: Bash
+    command: "rm -rf ~"
+    decision: deny
+    locked: true
+    reason: "Deleting your home folder is never allowed."
+
+  - id: git-status
+    tool: Bash
+    command: "git status"
+    decision: allow
+    reason: "Read-only."
+
+  - id: git-any
+    tool: Bash
+    command: "git *"
+    decision: allow
+    reason: "Everyday git."
+
+  - id: git-push
+    tool: Bash
+    command: "git push*"
+    decision: ask
+    reason: "Pushing changes the remote. Check the branch first."
+
+  - id: env-files
+    tool: [Read, Edit, Write, Grep]
+    path: "*/.env"
+    decision: deny
+    locked: true
+    reason: "Keep .env away from the model. Put the value in the Keychain instead."
+
+  - id: project-files
+    tool: [Read, Edit]
+    path: "~/Projects/app/*"
+    decision: allow
+    reason: "Your own project."
+
+  - id: web
+    tool: WebFetch
+    decision: ask
+    reason: "Check the address before fetching."
+`;
+
+function rules(text: string): LoadedRules {
+  const loaded = loadRules(text);
+  if (!loaded.ok) throw new Error(`test rules are invalid: ${JSON.stringify(loaded.problems)}`);
+  return loaded;
+}
+
+/** Build a rules file from short rule lines: id, tool, target, decision, locked. */
+function file(...lines: string[]): LoadedRules {
+  return rules(`version: 1\nrules:\n${lines.join('')}`);
+}
+function rule(id: string, tool: string, target: string, decision: string, locked = false): string {
+  return `  - id: ${id}\n    tool: ${tool}\n${target === '' ? '' : `    ${target}\n`}    decision: ${decision}\n    locked: ${String(locked)}\n    reason: "Reason of ${id}."\n`;
+}
+
+const bash = (...commands: string[][]): ToolCall => ({ kind: 'bash', commands });
+const read = (path: string): ToolCall => ({ kind: 'file', tool: 'Read', path });
+const sample = rules(SAMPLE);
+
+describe('the eight example calls from the plan', () => {
+  it('1. git status: exact beats pattern', () => {
+    expect(decide(bash(['git', 'status']), sample, where)).toMatchObject({ decision: 'allow', rule: 'git-status' });
+  });
+
+  it('2. git push --force origin main: more fixed characters wins', () => {
+    expect(decide(bash(['git', 'push', '--force', 'origin', 'main']), sample, where)).toMatchObject({ decision: 'ask', rule: 'git-push' });
+  });
+
+  it('3. git status then rm -rf ~: the strictest command wins', () => {
+    const answer = decide(bash(['git', 'status'], ['rm', '-rf', '~']), sample, where);
+    expect(answer).toMatchObject({ decision: 'deny', rule: 'no-delete-home' });
+    expect(answer.parts).toEqual([
+      { decision: 'allow', rule: 'git-status' },
+      { decision: 'deny', rule: 'no-delete-home' },
+    ]);
+    expect(answer.reason).toBe("Command 2 of 2 is blocked by locked rule 'no-delete-home': Deleting your home folder is never allowed.");
+  });
+
+  it('4. echo "rm -rf ~": the harmless look-alike gets no decision', () => {
+    expect(decide(bash(['echo', 'rm -rf ~']), sample, where)).toMatchObject({ decision: 'none', rule: null });
+  });
+
+  it('5. git log | sh: one allowed command never hides an unknown one', () => {
+    const answer = decide(bash(['git', 'log'], ['sh']), sample, where);
+    expect(answer).toMatchObject({ decision: 'none', rule: null });
+    expect(answer.reason).toBe("No rule matches command 2 of 2, so Claude Code's own permission prompt decides.");
+  });
+
+  it('6. Read a/../.env: locked beats more specific', () => {
+    expect(decide(read('a/../.env'), sample, where)).toMatchObject({ decision: 'deny', rule: 'env-files' });
+  });
+
+  it('7. the same without the lock: the ladder trap, 15 beats 5', () => {
+    const unlocked = rules(SAMPLE.replace('decision: deny\n    locked: true\n    reason: "Keep', 'decision: deny\n    reason: "Keep'));
+    expect(decide(read('a/../.env'), unlocked, where)).toMatchObject({ decision: 'allow', rule: 'project-files' });
+  });
+
+  it('8. WebFetch: a whole-tool rule', () => {
+    expect(decide({ kind: 'other', tool: 'WebFetch' }, sample, where)).toMatchObject({ decision: 'ask', rule: 'web' });
+  });
+});
+
+describe('two locked rules: the strictest wins, with no ladder', () => {
+  // The allow comes first in the file, so file order cannot hide a bug.
+  const ssh = file(
+    rule('ssh-config-ok', 'Read', 'path: "~/.ssh/config"', 'allow', true),
+    rule('no-ssh', 'Read', 'path: "~/.ssh/*"', 'deny', true),
+  );
+
+  it('a locked deny beats an exact locked allow', () => {
+    expect(decide(read('~/.ssh/config'), ssh, where)).toMatchObject({ decision: 'deny', rule: 'no-ssh' });
+  });
+
+  it('only the locked deny matches another key', () => {
+    expect(decide(read('/Users/dev/.ssh/id_ed25519'), ssh, where)).toMatchObject({ decision: 'deny', rule: 'no-ssh' });
+  });
+
+  it('a locked ask beats a more specific locked allow', () => {
+    const rs = file(rule('ok', 'Bash', 'command: "npm test"', 'allow', true), rule('npm', 'Bash', 'command: "npm *"', 'ask', true));
+    expect(decide(bash(['npm', 'test']), rs, where)).toMatchObject({ decision: 'ask', rule: 'npm' });
+  });
+
+  it('two locked rules with the same answer: the first in the file', () => {
+    const rs = file(rule('first', 'Bash', 'command: "npm *"', 'deny', true), rule('second', 'Bash', 'command: "npm test"', 'deny', true));
+    expect(decide(bash(['npm', 'test']), rs, where)).toMatchObject({ decision: 'deny', rule: 'first' });
+  });
+
+  it('a locked allow still beats an unlocked deny', () => {
+    const rs = file(rule('no', 'Bash', 'command: "npm test"', 'deny'), rule('yes', 'Bash', 'command: "npm *"', 'allow', true));
+    expect(decide(bash(['npm', 'test']), rs, where)).toMatchObject({ decision: 'allow', rule: 'yes' });
+  });
+
+  it('to carve out ~/.ssh/config, leave the broad rule unlocked', () => {
+    const rs = file(rule('no-ssh', 'Read', 'path: "~/.ssh/*"', 'deny'), rule('ssh-config-ok', 'Read', 'path: "~/.ssh/config"', 'allow'));
+    expect(decide(read('~/.ssh/config'), rs, where)).toMatchObject({ decision: 'allow', rule: 'ssh-config-ok' });
+  });
+});
+
+describe('the ladder, unlocked', () => {
+  it('exact beats pattern, even when the pattern has more fixed characters', () => {
+    const rs = file(rule('long', 'Bash', 'command: "git status --short*"', 'deny'), rule('exact', 'Bash', 'command: "git status --short"', 'allow'));
+    expect(decide(bash(['git', 'status', '--short']), rs, where)).toMatchObject({ rule: 'exact' });
+  });
+
+  it('pattern beats whole tool, even when the whole-tool rule is stricter', () => {
+    const rs = file(rule('all', 'Bash', '', 'deny'), rule('ls', 'Bash', 'command: "ls*"', 'allow'));
+    expect(decide(bash(['ls', '-la']), rs, where)).toMatchObject({ decision: 'allow', rule: 'ls' });
+  });
+
+  it('exact beats whole tool', () => {
+    const rs = file(rule('all', 'Read', '', 'deny'), rule('one', 'Read', 'path: "/etc/hosts"', 'allow'));
+    expect(decide(read('/etc/hosts'), rs, where)).toMatchObject({ decision: 'allow', rule: 'one' });
+  });
+
+  it('between patterns, more fixed characters wins, whatever the answer', () => {
+    const rs = file(rule('short', 'Bash', 'command: "*--force*"', 'deny'), rule('long', 'Bash', 'command: "git push origin *"', 'allow'));
+    expect(decide(bash(['git', 'push', 'origin', '--force']), rs, where)).toMatchObject({ decision: 'allow', rule: 'long' });
+  });
+
+  it('a tie on the same rung and count: deny > ask > allow', () => {
+    const rs = file(
+      rule('a', 'Bash', 'command: "x *"', 'allow'),
+      rule('b', 'Bash', 'command: "* y"', 'ask'),
+      rule('c', 'Bash', 'command: "x*y"', 'deny'),
+    );
+    expect(decide(bash(['x', 'y']), rs, where)).toMatchObject({ decision: 'deny', rule: 'c' });
+    const noDeny = file(rule('a', 'Bash', 'command: "x *"', 'allow'), rule('b', 'Bash', 'command: "* y"', 'ask'));
+    expect(decide(bash(['x', 'y']), noDeny, where)).toMatchObject({ decision: 'ask', rule: 'b' });
+  });
+
+  it('a full tie with the same answer: the first in the file', () => {
+    const rs = file(rule('one', 'WebFetch', '', 'ask'), rule('two', 'WebFetch', '', 'ask'));
+    expect(decide({ kind: 'other', tool: 'WebFetch' }, rs, where)).toMatchObject({ rule: 'one' });
+  });
+
+  it('a lock only applies to its own command', () => {
+    const rs = file(rule('tests', 'Bash', 'command: "npm test"', 'allow', true));
+    expect(decide(bash(['npm', 'test'], ['rm', '-rf', '/']), rs, where)).toMatchObject({ decision: 'none', rule: null });
+  });
+});
+
+describe('fixed characters are counted as written, so every Mac agrees', () => {
+  // As written: `~/app/*` has 6, `*/app/.env` has 9, so the deny wins.
+  // Counted after `~` expands, the long home would make the allow win.
+  const rs = file(rule('app', 'Read', 'path: "~/app/*"', 'allow'), rule('env', 'Read', 'path: "*/app/.env"', 'deny'));
+
+  it.each(['/u', '/Users/averyveryverylongname'])('home %s', (home) => {
+    expect(decide(read('~/app/.env'), rs, { cwd: home, home })).toMatchObject({ decision: 'deny', rule: 'env' });
+  });
+});
+
+describe('the whole call: deny > ask > none > allow', () => {
+  const rs = file(
+    rule('ok', 'Bash', 'command: "ok"', 'allow'),
+    rule('check', 'Bash', 'command: "check"', 'ask'),
+    rule('no', 'Bash', 'command: "no"', 'deny'),
+  );
+  const answer = (...programs: string[]): string => decide(bash(...programs.map((p) => [p])), rs, where).decision;
+
+  it('orders the answers', () => {
+    expect(answer('ok', 'ok')).toBe('allow');
+    expect(answer('ok', 'unknown')).toBe('none');
+    expect(answer('unknown', 'check')).toBe('ask');
+    expect(answer('check', 'no', 'unknown')).toBe('deny');
+  });
+
+  it('explains an all-allowed call', () => {
+    expect(decide(bash(['ok'], ['ok']), rs, where).reason).toBe("All 2 commands are allowed, by rule 'ok'.");
+  });
+});
+
+describe('each rule type: a dangerous case and a harmless look-alike', () => {
+  it('Bash command: rm -rf ~ / echo "rm -rf ~"', () => {
+    expect(decide(bash(['rm', '-rf', '~']), sample, where).decision).toBe('deny');
+    expect(decide(bash(['echo', 'rm -rf ~']), sample, where).decision).toBe('none');
+  });
+
+  it('file path: .env / .env.example', () => {
+    expect(decide(read('.env'), sample, where).decision).toBe('deny');
+    expect(decide(read('.env.example'), sample, where)).toMatchObject({ decision: 'allow', rule: 'project-files' });
+  });
+
+  it('whole tool: WebFetch / WebFetcher', () => {
+    expect(decide({ kind: 'other', tool: 'WebFetch' }, sample, where).decision).toBe('ask');
+    expect(decide({ kind: 'other', tool: 'WebFetcher' }, sample, where).decision).toBe('none');
+  });
+
+  it('a file rule only applies to its own tools', () => {
+    expect(decide({ kind: 'file', tool: 'Glob', path: '.env' }, sample, where).decision).toBe('none');
+    expect(decide({ kind: 'file', tool: 'Grep', path: '.env' }, sample, where).decision).toBe('deny');
+  });
+});
+
+describe('spellings: which the engine alone catches', () => {
+  const caught = (...words: string[]): string => decide(bash(words), sample, where).decision;
+
+  it('caught: the program name in another case, and ~ written out', () => {
+    expect(caught('RM', '-rf', '~')).toBe('deny');
+    expect(caught('rm', '-rf', '/Users/dev')).toBe('deny');
+    expect(caught('Git', 'status')).toBe('allow');
+  });
+
+  it('caught: a file path in every spelling', () => {
+    for (const path of ['./.env', 'a/../.env', '/Users/dev/Projects/app/.env', '~/Projects/app/.ENV', '/USERS/dev/projects/app/.env']) {
+      expect(decide(read(path), sample, where).decision, path).toBe('deny');
+    }
+  });
+
+  it('not caught by the engine alone: the parser plan must hand over the stripped form too', () => {
+    // These answer none, not allow: Claude Code still asks. Listed in "Ways around it".
+    expect(caught('rm', '-fr', '~')).toBe('none');
+    expect(caught('rm', '-r', '-f', '~')).toBe('none');
+    expect(caught('rm', '-rf', '~/')).toBe('none');
+    expect(caught('/bin/rm', '-rf', '~')).toBe('none');
+    expect(caught('sudo', 'rm', '-rf', '~')).toBe('none');
+    // With both forms handed over, strictest-wins catches the wrapper.
+    expect(decide(bash(['sudo', 'rm', '-rf', '~'], ['rm', '-rf', '~']), sample, where).decision).toBe('deny');
+    // And a path-qualified program is not allowed by `git *`.
+    expect(caught('/tmp/evil/git', 'status')).toBe('none');
+  });
+});
+
+describe('fail closed', () => {
+  it('invalid rules deny every call, naming the line and rule', () => {
+    const bad = loadRules('version: 1\nrules:\n  - id: git-status\n    tool: Bash\n    command: "git status"\n    decision: allow\n    lokced: true\n    reason: x\n');
+    const answer = decide(bash(['git', 'status']), bad, where);
+    expect(answer).toEqual({
+      decision: 'deny',
+      rule: null,
+      reason: "The rules file has a problem at line 7, rule 'git-status': unknown key 'lokced'. Every call is blocked until it is fixed.",
+      parts: [],
+    });
+    expect(decide({ kind: 'other', tool: 'WebFetch' }, bad, where).decision).toBe('deny');
+  });
+
+  it('counts the other problems', () => {
+    const bad = loadRules('version: 1\nrules:\n  - id: a\n    tool: Bash\n  - id: b\n    tool: Bash\n');
+    expect(decide(bash(['ls']), bad, where).reason).toMatch(/\(and 3 more\)/);
+  });
+
+  it('an empty Bash call, an empty command, or an empty program denies', () => {
+    expect(decide(bash(), sample, where).decision).toBe('deny');
+    expect(decide(bash(['git', 'status'], []), sample, where)).toMatchObject({ decision: 'deny', reason: 'Command 2 of 2 has no program name, so it is blocked.' });
+    expect(decide(bash(['', 'x']), sample, where).decision).toBe('deny');
+  });
+
+  it('a program name with whitespace denies, so "git /x" cannot pass as git', () => {
+    expect(decide(bash(['git /x']), sample, where).decision).toBe('deny');
+    expect(decide(bash(['git\tstatus']), sample, where).decision).toBe('deny');
+  });
+
+  it('an empty path or ~user denies', () => {
+    expect(decide(read(''), sample, where).decision).toBe('deny');
+    expect(decide(read('~bob/.env'), sample, where).decision).toBe('deny');
+  });
+
+  it('a call whose kind and tool disagree denies', () => {
+    const odd = [
+      { kind: 'other', tool: 'Bash' },
+      { kind: 'other', tool: 'Read' },
+      { kind: 'file', tool: 'WebFetch', path: '/x' },
+      { kind: 'file', tool: 'Read' },
+      { kind: 'bash', commands: 'rm -rf ~' },
+      { kind: 'bash', commands: [['ls']], extra: 1 },
+      { kind: 'other', tool: '' },
+      { kind: 'nope' },
+      null,
+    ];
+    for (const call of odd) expect(decide(call as unknown as ToolCall, sample, where).decision, JSON.stringify(call)).toBe('deny');
+  });
+
+  it('a relative or missing folder denies', () => {
+    expect(decide(bash(['git', 'status']), sample, { cwd: 'Projects/app', home: '/Users/dev' }).decision).toBe('deny');
+    expect(decide(bash(['git', 'status']), sample, { cwd: '/x' } as unknown as Where).decision).toBe('deny');
+  });
+
+  it('a home folder with a trailing / still matches ~', () => {
+    expect(decide(bash(['rm', '-rf', '/Users/dev']), sample, { cwd: '/', home: '/Users/dev/' }).decision).toBe('deny');
+  });
+});
+
+describe('reasons never quote the command or the path', () => {
+  // Clearly fake. Stands in for a real secret typed into a command or a file name.
+  const FAKE = 'FAKE_TEST_SECRET_not_real_0000';
+
+  it.each<[string, ToolCall]>([
+    ['allowed command', bash(['git', 'status'], ['git', 'log', FAKE])],
+    ['asked command', bash(['git', 'push', FAKE])],
+    ['denied command', bash(['rm', '-rf', '~'], ['echo', FAKE])],
+    ['unknown command', bash(['curl', FAKE])],
+    ['program with a space', bash([`${FAKE} x`])],
+    ['denied path', read(`/x/${FAKE}/.env`)],
+    ['allowed path', read(FAKE)],
+    ['unknown path', read(`/tmp/${FAKE}`)],
+    ['~user path', read(`~${FAKE}`)],
+  ])('%s', (_, call) => {
+    expect(JSON.stringify(decide(call, sample, where))).not.toContain(FAKE);
+  });
+});
+
+describe('same input, same answer', () => {
+  it('gives the same answer every time', () => {
+    const call = bash(['git', 'push'], ['git', 'status']);
+    expect(decide(call, sample, where)).toEqual(decide(call, sample, where));
+    expect(loadRules(SAMPLE)).toEqual(loadRules(SAMPLE));
+  });
+});
