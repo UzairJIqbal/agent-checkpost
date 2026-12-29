@@ -19,6 +19,13 @@ export function toWord(text: string): Word {
   });
 }
 
+/**
+ * Stands for UNKNOWN inside text that is parsed again, such as `bash -c "rm $X"`,
+ * because the parser refuses NUL. A private-use letter: it has no meaning, and a
+ * line that really contains it is only asked about.
+ */
+export const HOLE = '\uE000';
+
 /** Characters that end a word when they are not quoted. The grammar should never leave one inside. */
 const ENDS_WORD = /[\s;&|<>()'"`]/;
 
@@ -83,6 +90,7 @@ export class WordBuilder {
 
   /** The finished word. `home` is what `~` means here, or UNKNOWN. */
   finish(home: string): string {
+    this.text = this.text.replaceAll(HOLE, UNKNOWN);
     const { text, quoted } = this;
     const bareAt = (index: number, char: string): boolean => text.charAt(index) === char && quoted[index] === false;
 

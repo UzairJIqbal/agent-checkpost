@@ -37,7 +37,7 @@ function parse(parser: Parser, line: string, { cwd, home, shell }: Start): BashC
   try {
     if (!cwd.startsWith('/') || !home.startsWith('/')) return refuse('unsupported');
     const walker = new Walker(parser, { cwd: normalizeFolder(cwd), home: normalizeFolder(home), shell });
-    walker.line(line);
+    walker.read(line);
     return {
       kind: 'bash',
       commands: walker.found.commands.map(({ forms }) => ({

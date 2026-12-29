@@ -295,7 +295,7 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 - [x] 2. Extend the call schema and `decide`: forms, files, unknown pieces, `problem`. Check: all plan 02 tests pass in the new shape; new tests for choices 1 and 2; `"~/x"` in quotes is not the home folder.
 - [x] 3. Parser core: loading, refusing errors and unlisted syntax, words, quotes, unknown pieces. Check: each word type has a test; every unlisted type denies.
 - [x] 4. Splitting: all separators, subshells, substitutions, loops, functions, and the redirect and heredoc corrections. Check: each row of the first "Ways around it" table is a test.
-- [ ] 5. Wrappers and text parsed again: `bash -c`, `eval`, `xargs`, `find -exec`, and the commit message case. Check: each has a dangerous case and a look-alike.
+- [x] 5. Wrappers and text parsed again: `bash -c`, `eval`, `xargs`, `find -exec`, and the commit message case. Check: each has a dangerous case and a look-alike.
 - [ ] 6. Files and `cd`. Check: `cd .. && cat .env`, `cd x; cat .env`, `(cd x); cat .env`, `cd $X && cat .env`.
 - [ ] 7. The twelve examples, and the differential test: harmless lines that print a marker run in real zsh and bash in an empty temporary folder **[starts a process]**. Whenever the marker appears, the parser must have found that command, or the answer must be ask or deny. Check: passes in both shells.
 - [ ] 8. Measure time per call, the longest allowed line and the deepest nesting. Check: numbers in `Result`.

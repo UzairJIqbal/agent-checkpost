@@ -3,8 +3,10 @@
 // disagree about a line, the correction is here.
 import type { Node, Parser } from 'web-tree-sitter';
 import { UNKNOWN } from '../match.js';
+import { resolve } from './folders.js';
 import { readTree } from './tree.js';
-import { decodeAnsi, Unreadable, WordBuilder } from './words.js';
+import { decodeAnsi, HOLE, Unreadable, WordBuilder } from './words.js';
+import { findCommands, programName, scripts, unwrap } from './wrappers.js';
 
 export type Start = { cwd: string; home: string; shell: 'zsh' | 'bash' };
 
@@ -22,9 +24,35 @@ type Draft = {
   words: string[];
   /** Words only bash sees: in `echo x >! f`, zsh takes `f` as the file. */
   bashOnly: Set<number>;
+  /** What a redirect or heredoc passes in, or null. */
+  stdin: string | null;
   /** What runs after this command: the grammar puts `| b` in `a <<EOF | b` inside the heredoc. */
   after: (() => void)[];
 };
+
+/**
+ * What changes while a line runs. A subshell gets a copy.
+ * `ok` and `fail` are the folders after the last statement, if it worked or not:
+ * after `cd x && …` we are in x, after `cd x || …` we are not.
+ */
+type State = Readonly<{
+  here: string[];
+  ok: string[];
+  fail: string[];
+  home: string;
+  /** What a command here can read: null for nothing, UNKNOWN for a pipe or a file. */
+  stdin: string | null;
+  shell: Start['shell'];
+}>;
+
+/** With more possible folders than this we stop listing them and ask. */
+const MAX_FOLDERS = 8;
+
+/** Changing one of these changes what `~`, `$PWD` or `cd x` mean. */
+const PLACES = /^(HOME|PWD|CDPATH|cdpath)(?!\w)/;
+
+/** Programs whose words can set a variable. */
+const SETS_VARIABLES = new Set(['export', 'declare', 'typeset', 'local', 'readonly', 'unset', 'read', 'getopts', 'printf', 'let', 'mapfile', 'readarray']);
 
 /** How deep commands inside text (`bash -c`, `eval`, backticks) may go. */
 const MAX_DEPTH = 8;
@@ -43,14 +71,31 @@ export class Walker {
   private source = '';
   private dashes = new Set<number>();
   private depth = 0;
+  private state: State;
+
+  // Some things make what we read uncertain only in combination, and maybe later
+  // in the line. Then the whole line asks, unless a rule denies it.
+  private doubt = false;
+  private redefined = false; // a function, alias or trap: `cat` or `cd` may not be what it seems
+  private moved = false; // a `cd`
+  private catRead = false; // we took the text of `$(cat <<EOF …)` as known
 
   constructor(
     private readonly parser: Parser,
-    private readonly start: Start,
-  ) {}
+    start: Start,
+  ) {
+    const here = [start.cwd];
+    this.state = { here, ok: here, fail: here, home: start.home, stdin: null, shell: start.shell };
+  }
+
+  /** Read a whole line. */
+  read(line: string): void {
+    this.line(line);
+    if (this.doubt || (this.redefined && (this.moved || this.catRead))) this.record([{ assign: [], words: [UNKNOWN] }]);
+  }
 
   /** Read a line, or text that a shell will run as a line. */
-  line(text: string): void {
+  private line(text: string): void {
     if (this.depth >= MAX_DEPTH) throw new Unreadable('too-deep');
     const { source, dashes } = this;
     const reading = readTree(this.parser, text);
@@ -73,11 +118,48 @@ export class Walker {
 
   /** Statements in a row. `skip` names the keywords around them, such as `do` and `done`. */
   private statements(nodes: Node[], ...skip: string[]): void {
-    for (const node of nodes) {
-      if (node.type === ';' || node.type === '&' || node.type === '\n' || node.type === 'comment') continue;
-      if (!node.isNamed && skip.includes(node.type)) continue;
-      this.statement(node);
-    }
+    this.settle();
+    nodes.forEach((node, index) => {
+      if (node.type === ';' || node.type === '&' || node.type === '\n' || node.type === 'comment') return;
+      if (!node.isNamed && skip.includes(node.type)) return;
+      this.state = { ...this.state, here: union(this.state.ok, this.state.fail) };
+      if (nodes[index + 1]?.type === '&') {
+        this.isolated(() => {
+          this.statement(node);
+        });
+        this.settle();
+      } else this.statement(node);
+    });
+  }
+
+  /** Nothing ran, or nothing that could move us: success and failure leave us here. */
+  private settle(folders = this.state.here): void {
+    if (folders.length > MAX_FOLDERS) this.doubt = true;
+    const here = folders.slice(0, MAX_FOLDERS);
+    this.state = { ...this.state, here, ok: here, fail: here };
+  }
+
+  /** Run something in a copy of the shell: nothing it changes stays. */
+  private isolated(run: () => void, changes: Partial<State> = {}): void {
+    const before = this.state;
+    this.state = { ...before, ...changes };
+    run();
+    this.state = before;
+  }
+
+  /** Run something that may repeat, or run zero times. A `cd` inside then leads anywhere. */
+  private loop(run: () => void): void {
+    const before = this.state;
+    run();
+    const after = union(before.here, this.state.ok, this.state.fail);
+    if (after.length > before.here.length || this.state.home !== before.home) this.doubt = true;
+    this.settle(after);
+  }
+
+  /** Read a body that runs at some other moment, maybe in another folder: a function, an alias, a trap. */
+  private later(run: () => void): void {
+    this.redefined = true;
+    this.isolated(run);
   }
 
   private statement(node: Node, tail: Tail[] = []): void {
@@ -102,12 +184,18 @@ export class Walker {
         this.redirected(node, tail);
         return;
       case 'list':
+        this.list(children, tail);
+        return;
       case 'pipeline':
-        this.joined(children, tail);
+        this.pipeline(children, tail);
         return;
-      case 'negated_command':
-        this.joined(children.slice(1), tail);
+      case 'negated_command': {
+        const inner = children[1];
+        if (inner === undefined || children.length !== 2) throw new Unreadable('unsupported');
+        this.statement(inner, tail);
+        this.state = { ...this.state, ok: this.state.fail, fail: this.state.ok };
         return;
+      }
       case 'test_command':
         this.test(node, tail);
         return;
@@ -119,7 +207,10 @@ export class Walker {
         return;
       case 'subshell':
         this.around(tail, () => {
-          this.statements(children, '(', ')');
+          this.isolated(() => {
+            this.statements(children, '(', ')');
+          });
+          this.settle();
         });
         return;
       case 'function_definition':
@@ -127,22 +218,22 @@ export class Walker {
           const body = node.childForFieldName('body');
           const redirect = node.childrenForFieldName('redirect');
           if (body === null) throw new Unreadable('unsupported');
-          this.statement(body, redirect);
+          this.later(() => {
+            this.statement(body, redirect);
+          });
+          this.settle();
         });
         return;
       case 'if_statement':
-      case 'elif_clause':
-      case 'else_clause':
         this.around(tail, () => {
-          for (const child of children) {
-            if (child.type === 'elif_clause' || child.type === 'else_clause') this.statement(child);
-            else this.statements([child], 'if', 'then', 'elif', 'else', 'fi');
-          }
+          this.branches(children);
         });
         return;
       case 'while_statement':
         this.around(tail, () => {
-          this.statements(children, 'while', 'until');
+          this.loop(() => {
+            this.statements(children, 'while', 'until');
+          });
         });
         return;
       case 'do_group':
@@ -150,7 +241,9 @@ export class Walker {
         return;
       case 'for_statement':
         this.around(tail, () => {
-          this.forLoop(node);
+          this.loop(() => {
+            this.forLoop(node);
+          });
         });
         return;
       case 'c_style_for_statement':
@@ -158,7 +251,9 @@ export class Walker {
           const body = node.childForFieldName('body');
           if (body === null) throw new Unreadable('unsupported');
           this.arithmetic(children.filter((child) => child.endIndex <= body.startIndex && child.type !== 'for'));
-          this.statement(body);
+          this.loop(() => {
+            this.statement(body);
+          });
         });
         return;
       case 'case_statement':
@@ -171,12 +266,68 @@ export class Walker {
     }
   }
 
-  /** `a && b`, `a | b`: redirects after the last command belong to that command. */
-  private joined(nodes: Node[], tail: Tail[]): void {
-    const statements = nodes.filter((node) => !['&&', '||', '|', '|&'].includes(node.type));
-    statements.forEach((node, index) => {
-      this.statement(node, index === statements.length - 1 ? tail : []);
+  /** `a && b || c`. Redirects after the last command belong to that command. */
+  private list(nodes: Node[], tail: Tail[]): void {
+    let ok: string[] = [];
+    let fail: string[] = [];
+    nodes.forEach((node, index) => {
+      if (node.type === '&&') {
+        ({ fail } = this.state);
+        ok = [];
+        this.state = { ...this.state, here: this.state.ok };
+      } else if (node.type === '||') {
+        ({ ok } = this.state);
+        fail = [];
+        this.state = { ...this.state, here: this.state.fail };
+      } else {
+        this.statement(node, index === nodes.length - 1 ? tail : []);
+        this.state = { ...this.state, ok: union(ok, this.state.ok), fail: union(fail, this.state.fail) };
+      }
     });
+  }
+
+  /** `a | b`: each runs in its own copy, but zsh runs the last one in this shell. */
+  private pipeline(nodes: Node[], tail: Tail[], piped = false): void {
+    const commands = nodes.filter((node) => node.type !== '|' && node.type !== '|&');
+    const before = this.state;
+    commands.forEach((node, index) => {
+      const last = index === commands.length - 1;
+      this.state = { ...before, stdin: piped || index > 0 ? UNKNOWN : before.stdin };
+      this.statement(node, last ? tail : []);
+    });
+    const after = union(before.here, this.state.ok, this.state.fail);
+    if (this.state.home !== before.home) this.doubt = true;
+    this.state = before;
+    this.settle(after);
+  }
+
+  /** `if a; then b; elif c; then d; else e; fi` */
+  private branches(nodes: Node[]): void {
+    const then = nodes.findIndex((node) => node.type === 'then');
+    const clauses = nodes.filter((node) => node.type === 'elif_clause' || node.type === 'else_clause');
+    const body = nodes.slice(then + 1).filter((node) => !clauses.includes(node));
+    this.statements(nodes.slice(0, then), 'if', 'elif');
+    const { ok, fail } = this.state;
+    this.state = { ...this.state, here: ok };
+    this.statements(body, 'fi');
+    let after = union(this.state.ok, this.state.fail);
+    if (clauses.length === 0) after = union(after, fail);
+    let tested = fail;
+    // Each clause of the flat list starts where the test before it failed.
+    for (const clause of clauses) {
+      this.state = { ...this.state, here: tested };
+      if (clause.type === 'else_clause') this.statements(clause.children, 'else');
+      else {
+        const at = clause.children.findIndex((node) => node.type === 'then');
+        this.statements(clause.children.slice(0, at), 'elif');
+        tested = this.state.fail;
+        this.state = { ...this.state, here: this.state.ok };
+        this.statements(clause.children.slice(at + 1));
+        after = union(after, tested);
+      }
+      after = union(after, this.state.ok, this.state.fail);
+    }
+    this.settle(after);
   }
 
   private redirected(node: Node, tail: Tail[]): void {
@@ -200,7 +351,10 @@ export class Walker {
     const draft = newDraft();
     this.takeTail(tail, draft);
     if (draft.words.length > 0) throw new Unreadable('unsupported');
+    const { stdin } = this.state;
+    if (draft.stdin !== null) this.state = { ...this.state, stdin: UNKNOWN };
     run();
+    this.state = { ...this.state, stdin };
     for (const next of draft.after) next();
   }
 
@@ -211,11 +365,15 @@ export class Walker {
     // `for PATH in /tmp/evil` changes PATH just as `PATH=/tmp/evil` does.
     const values = node.childrenForFieldName('value').filter((value) => value.isNamed);
     const texts = values.length === 0 ? [UNKNOWN] : values.map((value) => this.word([value]));
-    for (const text of texts) this.emit([{ assign: [`${name.text}=${text}`], words: [] }]);
+    for (const text of texts) this.record([{ assign: [`${name.text}=${text}`], words: [] }]);
+    this.assigned([name.text]);
+    this.settle();
     this.statement(body);
   }
 
   private caseOf(node: Node): void {
+    // With `;&` one branch runs on into the next, so each starts from every folder so far.
+    let after = this.state.here;
     for (const child of node.children) {
       if (child.type !== 'case_item') {
         if (child.isNamed && child.type !== 'comment') this.nested(child);
@@ -225,7 +383,10 @@ export class Walker {
       for (const part of child.children) {
         if (values.has(part.id)) this.nested(part);
         else this.statements([part], '(', ')', '|', ';;', ';&', ';;&');
+        this.state = { ...this.state, here: union(this.state.ok, this.state.fail) };
       }
+      after = union(after, this.state.here);
+      this.settle(after);
     }
   }
 
@@ -233,7 +394,9 @@ export class Walker {
   private arithmetic(nodes: Node[]): void {
     for (const node of nodes) this.nested(node);
     const text = nodes.map((node) => node.text).filter((part) => !['((', '))', ';'].includes(part)).join('; ');
-    this.emit([{ assign: [], words: ['let', /[$`]/.test(text) ? UNKNOWN : text] }]);
+    this.record([{ assign: [], words: ['let', /[$`]/.test(text) ? UNKNOWN : text] }]);
+    if (/\b(HOME|PWD|CDPATH)\b/.test(text)) this.doubt = true;
+    this.settle();
   }
 
   private test(node: Node, tail: Tail[]): void {
@@ -265,7 +428,8 @@ export class Walker {
     };
     node.children.forEach(collect);
     this.around(tail, () => {
-      this.emit([draft]);
+      this.record([draft]);
+      this.settle();
     });
   }
 
@@ -312,16 +476,71 @@ export class Walker {
   private finish(draft: Draft, tail: Tail[]): void {
     this.takeTail(tail, draft);
     const { assign, words, bashOnly } = draft;
-    if (assign.length > 0 || words.length > 0) {
-      const forms: TextForm[] = [{ assign, words }];
-      if (bashOnly.size > 0) forms.push({ assign, words: words.filter((_, index) => !bashOnly.has(index)) });
-      this.emit(forms);
+    this.settle();
+    if (words.length > 0) {
+      const spellings = [words];
+      if (bashOnly.size > 0) spellings.push(words.filter((_, index) => !bashOnly.has(index)));
+      this.run(assign, spellings, draft.stdin ?? this.state.stdin);
+    } else if (assign.length > 0) {
+      this.record([{ assign, words }]);
+      this.assigned(assign);
     }
     for (const next of draft.after) next();
   }
 
-  private emit(forms: TextForm[]): void {
+  private record(forms: TextForm[]): void {
     this.found.commands.push({ forms });
+  }
+
+  /** The line changes `HOME` or the like, so what we know about folders no longer holds. */
+  private assigned(names: string[]): void {
+    for (const name of names) {
+      if (!PLACES.test(name)) continue;
+      if (name.startsWith('HOME')) {
+        this.state = { ...this.state, home: UNKNOWN };
+        this.moved = true;
+      } else this.doubt = true;
+    }
+  }
+
+  /** One simple command: record it in every form, then follow what it does. */
+  private run(assign: string[], spellings: string[][], stdin: string | null): void {
+    const inners = spellings.map(unwrap);
+    const forms: TextForm[] = [];
+    for (const words of spellings) if (assign.length > 0) forms.push({ assign, words });
+    for (const inner of inners) for (const words of inner.forms) forms.push({ assign: [], words });
+    this.record(forms);
+
+    for (const { words, folder, assigns, local } of inners) {
+      const set = [...assign, ...assigns];
+      if (set.some((text) => /^(CDPATH|cdpath|PWD)\b/.test(text))) this.doubt = true;
+      const home = set.some((text) => /^HOME\b/.test(text)) ? UNKNOWN : this.state.home;
+      const here = folder === null ? this.state.here : this.state.here.map((from) => resolve(from, folder));
+
+      for (const inside of findCommands(words)) {
+        this.isolated(() => {
+          this.run([], [inside.words], null);
+        }, { home, here: inside.elsewhere ? [UNKNOWN] : here });
+      }
+
+      for (const { text, runs } of scripts(words, stdin)) {
+        const read = (): void => {
+          this.script(text);
+        };
+        if (runs === 'later') this.later(read);
+        else if (runs === 'here' && local) read();
+        else this.isolated(read, { home, here, stdin, shell: runs === 'here' ? this.state.shell : runs });
+      }
+
+      const name = programName(words[0]);
+      if (local && SETS_VARIABLES.has(name)) this.assigned(words.slice(1));
+    }
+  }
+
+  /** Text that a shell runs as a line. An unknown piece in it could be anything, so it also asks. */
+  private script(text: string): void {
+    if (text.includes(UNKNOWN)) this.record([{ assign: [], words: [UNKNOWN] }]);
+    if (text.replaceAll(UNKNOWN, '').trim() !== '') this.line(text.replaceAll(UNKNOWN, HOLE));
   }
 
   private assignment(node: Node): string {
@@ -347,8 +566,9 @@ export class Walker {
       if (item === '-') draft.words.push('-');
       else if (item.type === 'file_redirect') this.fileRedirect(item, draft);
       else if (item.type === 'heredoc_redirect') this.heredoc(item, draft);
-      else if (item.type === 'herestring_redirect') this.word(item.children.filter((child) => child.isNamed && child.type !== 'file_descriptor'));
-      else throw new Unreadable('unsupported');
+      else if (item.type === 'herestring_redirect') {
+        passIn(draft, this.word(item.children.filter((child) => child.isNamed && child.type !== 'file_descriptor')));
+      } else throw new Unreadable('unsupported');
     }
   }
 
@@ -377,6 +597,7 @@ export class Walker {
     const raw = this.source.slice(target[0]?.startIndex, target.at(-1)?.endIndex);
 
     if (operator === '<' || operator === '<&') {
+      passIn(draft, UNKNOWN);
       if (!(operator === '<&' && /^(\d+-?|-)$/.test(raw))) this.file('Read', target);
     } else if (['>', '>>', '>|', '&>', '&>>', '>&'].includes(operator)) {
       if (operator === '>&' && /^(\d+-?|-)$/.test(raw)) {
@@ -391,7 +612,7 @@ export class Walker {
           this.file('Write', second);
           extra(second, true);
         }
-      } else if (raw.startsWith('!')) this.addFile('Write', this.word(target).slice(1));
+      } else if (raw.startsWith('!')) this.redirect('Write', this.word(target).slice(1));
     } else throw new Unreadable('unsupported');
     for (const group of rest) extra(group);
   }
@@ -400,12 +621,15 @@ export class Walker {
     const path = this.word(target);
     // `> >(cmd)`: not a file but a command, which is judged as one.
     if (target.length === 1 && target[0]?.type === 'process_substitution') return;
-    this.addFile(access, path);
+    this.redirect(access, path);
   }
 
-  private addFile(access: 'Read' | 'Write', path: string): void {
-    const absolute = path.startsWith('/') || path.startsWith(UNKNOWN) ? path : `${this.start.cwd}/${path}`;
-    if (absolute !== '/dev/null') this.found.files.push({ access, path: absolute, from: 'redirect' });
+  private redirect(access: 'Read' | 'Write', path: string): void {
+    for (const folder of this.state.here) this.addFile(access, resolve(folder, path), 'redirect');
+  }
+
+  private addFile(access: 'Read' | 'Write', path: string, from: TextFile['from']): void {
+    if (path !== '/dev/null') this.found.files.push({ access, path, from });
   }
 
   /** Read a heredoc. Everything on its first line after `<<EOF` sits inside it in the tree. */
@@ -416,7 +640,7 @@ export class Walker {
     if (mark === undefined || end === undefined || operator === undefined) throw new Unreadable('unsupported');
     const bodyStart = this.source.indexOf('\n', mark.endIndex) + 1;
     const body = this.heredocBody(node, mark, end, bodyStart, operator.type === '<<-');
-    this.heredocText(body.text, bodyStart, body.node, /['"\\]/.test(mark.text));
+    passIn(draft, this.heredocText(body.text, bodyStart, body.node, /['"\\]/.test(mark.text)));
 
     let joiner = false;
     for (const child of node.children) {
@@ -426,11 +650,15 @@ export class Walker {
       if (child.type === '&&' || child.type === '||') joiner = true;
       else if (joiner) {
         draft.after.push(() => {
+          // The grammar loses which command `&&` waits for, so both outcomes count.
+          const before = union(this.state.ok, this.state.fail);
+          this.state = { ...this.state, here: before };
           this.statement(child);
+          this.settle(union(before, this.state.ok, this.state.fail));
         });
       } else if (child.type === 'pipeline') {
         draft.after.push(() => {
-          this.joined(child.children, []);
+          this.pipeline(child.children, [], true);
         });
       } else if (child.type === 'file_redirect' || child.type === 'herestring_redirect') this.takeTail([child], draft);
       else draft.words.push(this.word([child]));
@@ -479,7 +707,7 @@ export class Walker {
       } else if (piece !== undefined) {
         const builder = new WordBuilder();
         this.piece(piece, builder, true);
-        out += builder.finish(this.start.home);
+        out += builder.finish(this.state.home);
         i = piece.endIndex - start - 1;
       } else if (HIDDEN.test(text.slice(i, i + 2)) && char === '$') {
         throw new Unreadable('unsupported');
@@ -493,7 +721,7 @@ export class Walker {
   private word(pieces: Node[]): string {
     const builder = new WordBuilder();
     this.pieces(pieces, builder);
-    return builder.finish(this.start.home);
+    return builder.finish(this.state.home);
   }
 
   private pieces(pieces: Node[], builder: WordBuilder): void {
@@ -541,7 +769,18 @@ export class Walker {
         else this.unknown(node, builder);
         return;
       }
-      case 'command_substitution':
+      case 'command_substitution': {
+        const before = this.found.commands.length;
+        this.substitution(node, quoted);
+        const text = quoted ? this.catText(node) : null;
+        if (text === null) builder.unknown();
+        else {
+          // This `cat` only quotes text, so it is not a command to judge.
+          this.found.commands.length = before;
+          builder.add(text, true);
+        }
+        return;
+      }
       case 'process_substitution':
         this.substitution(node, quoted);
         builder.unknown();
@@ -575,8 +814,8 @@ export class Walker {
   }
 
   private variable(name: Node | undefined, builder: WordBuilder, quoted: boolean): void {
-    if (name?.text === 'HOME') builder.variable(this.start.home, quoted);
-    else if (name?.text === 'PWD') builder.variable(this.start.cwd, quoted);
+    if (name?.text === 'HOME') builder.variable(this.state.home, quoted);
+    else if (name?.text === 'PWD') builder.variable(this.state.here.length === 1 ? (this.state.here[0] ?? UNKNOWN) : UNKNOWN, quoted);
     else builder.unknown();
   }
 
@@ -600,7 +839,36 @@ export class Walker {
     } else if (node.isNamed && HIDDEN.test(node.text)) throw new Unreadable('unsupported');
   }
 
+  /**
+   * `"$(cat <<'EOF' … EOF)"` is how Claude Code writes commit messages, and its
+   * text is all there. Anything but a plain `cat` with one heredoc is null.
+   */
+  private catText(node: Node): string | null {
+    const [open, statement, close] = node.children;
+    if (open?.type !== '$(' || statement?.type !== 'redirected_statement' || close?.type !== ')' || node.childCount !== 3) return null;
+    const [body, heredoc] = statement.children;
+    if (body?.text !== 'cat' || heredoc?.type !== 'heredoc_redirect' || statement.childCount !== 2) return null;
+    const plain = ['<<', '<<-', 'heredoc_start', 'heredoc_body', 'heredoc_end'];
+    const mark = heredoc.children.find((child) => child.type === 'heredoc_start');
+    if (mark === undefined || heredoc.children.some((child) => !plain.includes(child.type))) return null;
+    const start = this.source.indexOf('\n', mark.endIndex) + 1;
+    // The end was checked when the heredoc was read, just before this.
+    const end = heredoc.endIndex;
+    let text = this.source.slice(start, this.source.lastIndexOf('\n', end - 1) + 1);
+    if (!/['"\\]/.test(mark.text) && /[$`\\]/.test(text)) return null;
+    if (heredoc.children[0]?.type === '<<-') text = text.replace(/^\t+/gm, '');
+    if (this.state.shell === 'bash' && !oldBashReads(text)) return null;
+    this.catRead = true;
+    return text.replace(/\n+$/, '');
+  }
+
   private substitution(node: Node, quoted: boolean): void {
+    this.isolated(() => {
+      this.substituted(node, quoted);
+    });
+  }
+
+  private substituted(node: Node, quoted: boolean): void {
     const open = node.children[0]?.type;
     if (open !== '`') {
       // `$(<file)` is a redirect with no command.
@@ -619,7 +887,37 @@ export class Walker {
 }
 
 function newDraft(): Draft {
-  return { assign: [], words: [], bashOnly: new Set(), after: [] };
+  return { assign: [], words: [], bashOnly: new Set(), stdin: null, after: [] };
+}
+
+/** Two inputs for one command: bash takes the last, zsh joins them. */
+function passIn(draft: Draft, text: string): void {
+  draft.stdin = draft.stdin === null ? text : UNKNOWN;
+}
+
+function union(...folders: string[][]): string[] {
+  return [...new Set(folders.flat())];
+}
+
+/**
+ * macOS's bash 3.2 looks for the `)` of `$(…)` without knowing about heredocs, so
+ * an unmatched `)` or quote in the text ends it early. True only if that cannot happen.
+ */
+function oldBashReads(text: string): boolean {
+  if (/[\\`]|\$['"{]/.test(text)) return false;
+  // It takes `# …` as a comment and skips the brackets and quotes in it.
+  if (/(^|\s)#.*[()'"]/m.test(text)) return false;
+  let depth = 0;
+  let quote = '';
+  for (const char of text) {
+    if (quote !== '') {
+      if (char === quote) quote = '';
+      else if ('()\'"'.includes(char)) return false;
+    } else if (char === "'" || char === '"') quote = char;
+    else if (char === '(') depth += 1;
+    else if (char === ')' && --depth < 0) return false;
+  }
+  return depth === 0 && quote === '';
 }
 
 /** Group pieces that touch: each group is one word to the shell. */

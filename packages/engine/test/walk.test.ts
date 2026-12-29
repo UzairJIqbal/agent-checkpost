@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { commands, files, forms, parse } from './helpers.js';
+import { commands, redirects, forms, parse } from './helpers.js';
 
 const refused = (line: string): string | undefined => parse(line).problem;
 
@@ -40,15 +40,15 @@ describe('ways around it: where the grammar and the shell disagree', () => {
     expect(commands('rm >x -rf ~')).toEqual(['rm|-rf|/Users/dev']);
     expect(commands('rm 2>&1 -rf ~')).toEqual(['rm|-rf|/Users/dev']);
     expect(commands('>x rm -rf ~')).toEqual(['rm|-rf|/Users/dev']);
-    expect(files('rm >x -rf ~')).toEqual(['Write /Users/dev/app/x']);
+    expect(redirects('rm >x -rf ~')).toEqual(['Write /Users/dev/app/x']);
     expect(commands('echo ">x -rf ~"')).toEqual(['echo|>x -rf ~']);
   });
 
   it('echo x >! .env: zsh writes .env, bash writes !', () => {
-    expect(files('echo x >! .env')).toEqual(['Write /Users/dev/app/!', 'Write /Users/dev/app/.env']);
-    expect(files('echo x >!.env')).toEqual(['Write /Users/dev/app/!.env', 'Write /Users/dev/app/.env']);
+    expect(redirects('echo x >! .env')).toEqual(['Write /Users/dev/app/!', 'Write /Users/dev/app/.env']);
+    expect(redirects('echo x >!.env')).toEqual(['Write /Users/dev/app/!.env', 'Write /Users/dev/app/.env']);
     expect(forms('rm >! x -rf ~')).toEqual([['rm|x|-rf|/Users/dev', 'rm|-rf|/Users/dev']]);
-    expect(files('echo "x >! .env"')).toEqual([]);
+    expect(redirects('echo "x >! .env"')).toEqual([]);
   });
 
   it('cat <<EOF | rm x: the next command sits inside the heredoc', () => {
@@ -69,7 +69,7 @@ describe('ways around it: where the grammar and the shell disagree', () => {
 
   it('a heredoc before other redirects and a pipe', () => {
     expect(commands("python3 - <<'EOF' 2>&1 | rm x\nhi\nEOF")).toEqual(['python3|-', 'rm|x']);
-    expect(files("python3 - <<'EOF' 2>&1 >f | rm x\nhi\nEOF")).toEqual(['Write /Users/dev/app/f']);
+    expect(redirects("python3 - <<'EOF' 2>&1 >f | rm x\nhi\nEOF")).toEqual(['Write /Users/dev/app/f']);
     expect(refused("echo \"cat <<'EOF' 2>&1 | rm x\nhi\nEOF")).toBe('syntax');
   });
 
@@ -94,14 +94,14 @@ describe('ways around it: where the grammar and the shell disagree', () => {
   });
 
   it('$(<.env) and < .env read a file with no command', () => {
-    expect(files('echo $(<.env)')).toEqual(['Read /Users/dev/app/.env']);
-    expect(files('< .env')).toEqual(['Read /Users/dev/app/.env']);
-    expect(files('echo "<.env"')).toEqual([]);
+    expect(redirects('echo $(<.env)')).toEqual(['Read /Users/dev/app/.env']);
+    expect(redirects('< .env')).toEqual(['Read /Users/dev/app/.env']);
+    expect(redirects('echo "<.env"')).toEqual([]);
   });
 
   it('[ a > b ] writes a file; [[ a > b ]] compares', () => {
-    expect(files('[ a > .env ]')).toEqual(['Write /Users/dev/app/.env']);
-    expect(files('[[ a > .env ]]')).toEqual([]);
+    expect(redirects('[ a > .env ]')).toEqual(['Write /Users/dev/app/.env']);
+    expect(redirects('[[ a > .env ]]')).toEqual([]);
   });
 });
 
@@ -125,7 +125,7 @@ describe('redirects', () => {
     ['while a; do b; done < f', ['Read /Users/dev/app/f']],
     ['cat <<EOF > f\nhi\nEOF', ['Write /Users/dev/app/f']],
   ])('%s', (line, expected) => {
-    expect(files(line)).toEqual(expected);
+    expect(redirects(line)).toEqual(expected);
   });
 });
 
@@ -148,6 +148,7 @@ describe('syntax that would hide a command is refused', () => {
   it('look-alikes that are fine', () => {
     expect(commands('find . -exec ls {} +; git stash pop stash@{0}; echo "{ a }"')).toEqual([
       'find|.|-exec|ls|{}|+',
+      'ls|¿',
       'git|stash|pop|stash@{0}',
       'echo|{ a }',
     ]);
