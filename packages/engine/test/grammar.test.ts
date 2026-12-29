@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { loadGrammar } from '../src/bash/index.js';
+import { createBashParser } from '../src/bash/index.js';
 import { grammarFiles } from './grammar.js';
 
 const sha256 = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
@@ -17,13 +17,13 @@ describe('the two WASM files', () => {
   });
 
   it('load and parse', async () => {
-    const parser = await loadGrammar(grammarFiles());
-    expect(parser.parse('git status')?.rootNode.hasError).toBe(false);
+    const parser = await createBashParser(grammarFiles());
+    expect(parser.parse('git status', { cwd: '/x', home: '/x', shell: 'zsh' }).problem).toBeUndefined();
   });
 
   it('a damaged file fails to load instead of giving a parser', async () => {
     const files = grammarFiles();
-    await expect(loadGrammar({ ...files, grammar: files.grammar.slice(0, 1000) })).rejects.toThrow();
+    await expect(createBashParser({ ...files, grammar: files.grammar.slice(0, 1000) })).rejects.toThrow();
   });
 });
 
