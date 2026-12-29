@@ -276,7 +276,7 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 
 ## Steps
 
-- [ ] 1. Add both dependencies, the `allowBuilds` line, the copy step and the `./bash` entry point. Check: clean install and `pnpm build` pass; the fingerprint test passes; the main entry point does not import the parser.
+- [x] 1. Add both dependencies, the `allowBuilds` line, the copy step and the `./bash` entry point. Check: clean install and `pnpm build` pass; the fingerprint test passes; the main entry point does not import the parser.
 - [ ] 2. Extend the call schema and `decide`: forms, files, unknown pieces, `problem`. Check: all plan 02 tests pass in the new shape; new tests for choices 1 and 2; `"~/x"` in quotes is not the home folder.
 - [ ] 3. Parser core: loading, refusing errors and unlisted syntax, words, quotes, unknown pieces. Check: each word type has a test; every unlisted type denies.
 - [ ] 4. Splitting: all separators, subshells, substitutions, loops, functions, and the redirect and heredoc corrections. Check: each row of the first "Ways around it" table is a test.
@@ -289,6 +289,7 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 ## Files
 
 - Create in `packages/engine/src/bash/`: `index.ts` (entry point), `words.ts`, `walk.ts`, `wrappers.ts`, `files.ts`, `folders.ts`, and a test file for each; `packages/engine/scripts/copy-grammar.mjs`.
+- *Changed while building:* tests that need the parser live in `packages/engine/test/`, with their own small `tsconfig.json` that knows Node. So `eslint.config.js` and the engine's own rules need no exception, and there is no `tsconfig.test.json`.
 - Change: `packages/engine/src/schema.ts`, `decide.ts`, `index.ts` and their tests; `packages/engine/package.json`; `pnpm-workspace.yaml`; `pnpm-lock.yaml`; `packages/engine/tsconfig.json` plus a new `tsconfig.test.json`; `eslint.config.js` (only the parser's tests may read files and start shells).
 - Already changed with this plan: `AGENTS.md` (your decision), `prompts/README.md`.
 
