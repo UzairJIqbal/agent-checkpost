@@ -3,7 +3,8 @@
 // disagree about a line, the correction is here.
 import type { Node, Parser } from 'web-tree-sitter';
 import { UNKNOWN } from '../match.js';
-import { resolve } from './folders.js';
+import { filesOf } from './files.js';
+import { changeFolder, resolve } from './folders.js';
 import { readTree } from './tree.js';
 import { decodeAnsi, HOLE, Unreadable, WordBuilder } from './words.js';
 import { findCommands, programName, scripts, unwrap } from './wrappers.js';
@@ -511,11 +512,15 @@ export class Walker {
     for (const inner of inners) for (const words of inner.forms) forms.push({ assign: [], words });
     this.record(forms);
 
-    for (const { words, folder, assigns, local } of inners) {
+    for (const { words, folder, assigns, local, repeated } of inners) {
       const set = [...assign, ...assigns];
       if (set.some((text) => /^(CDPATH|cdpath|PWD)\b/.test(text))) this.doubt = true;
       const home = set.some((text) => /^HOME\b/.test(text)) ? UNKNOWN : this.state.home;
       const here = folder === null ? this.state.here : this.state.here.map((from) => resolve(from, folder));
+
+      // If a wrapper hides the command, its words may still name files.
+      const named = words.length === 1 && words[0] === UNKNOWN ? (spellings[0] ?? []) : words;
+      for (const { access, path, from } of filesOf(named)) for (const place of here) this.addFile(access, resolve(place, path), from);
 
       for (const inside of findCommands(words)) {
         this.isolated(() => {
@@ -534,6 +539,12 @@ export class Walker {
 
       const name = programName(words[0]);
       if (local && SETS_VARIABLES.has(name)) this.assigned(words.slice(1));
+      const target = local ? changeFolder(words, here, home) : null;
+      if (target !== null) {
+        this.moved = true;
+        if (repeated) this.doubt = true;
+        this.state = { ...this.state, ok: union(target) };
+      }
     }
   }
 
