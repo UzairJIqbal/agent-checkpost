@@ -69,6 +69,8 @@ Safety rests on these. Never break one without asking; every plan says which it 
 5. **A real secret is never written down:** not in logs, reasons, errors, SQLite, test fixtures, or the command text handed back to Claude Code.
 6. **Redact before output leaves us.** A known secret value in tool output becomes `*****` before the model sees it, and before anything is logged.
 7. **Parse commands, never regex them.** Every command inside `&&`, `|`, `$( )` and `bash -c` is checked. The strictest answer wins for the whole call: deny > ask > no decision > allow, so one allowed command never hides an unknown one.
+   - **A value we cannot know before the command runs** (`$FOLDER`, `$(...)`, a glob like `.e*`) answers ask, unless a rule denies it. An allow rule cannot cover it, because we cannot say what it would allow. `$HOME`, `$PWD` and `~` are known.
+   - **A line the parser cannot parse still denies** (invariant 2).
    - **The parser and hook plans must cover the checklist** in "Ways around it" in `prompts/02-decision-engine.md` (wrappers, redirects, file arguments, symlinks).
 8. **Never damage the user's setup.** Back up `settings.json` before writing, change only our entry, and make `init` safe to run twice.
 9. **Scanning only reads.** It never runs, installs or imports what it scans.

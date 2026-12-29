@@ -1,0 +1,325 @@
+# 03 · Bash parser
+
+Status: approved
+
+<!-- review → approved → done, or dropped. Only the owner approves. -->
+
+**Request:** Read AGENTS.md first, then "Ways around it" in prompts/02-decision-engine.md. Plan feature 03: the Bash parser.
+
+Goal: turn one Bash command line into what the engine needs: every simple command inside it, plus every file it reads or writes. Use web-tree-sitter with tree-sitter-bash.
+
+Owner decision (add it to AGENTS.md):
+- A command with a value we cannot know before it runs ($FOLDER, $(...), a glob like .e*) answers ask, unless a rule denies it. An allow rule cannot cover it. $HOME, $PWD and ~ are known.
+- A line the parser cannot parse still denies (invariant 2).
+
+Requirements:
+- Split &&, ||, ;, |, &, new lines, subshells, $( ), backticks, <( ), loops and functions. Parse bash -c and sh -c strings again, and eval when its text is known.
+- Send wrapped commands both ways: as written, and with sudo, env, command, xargs, VAR=x and the program's folder removed.
+- Files: redirects (> .env, < .env) and file arguments (cat .env, cp .env x) go through the file rules as Read or Write. Extend the engine's input so one call can hold commands and files.
+- Follow cd inside the line: cd .. && cat .env must check the right folder. An unknown cd target makes later relative paths unknown.
+- git commit -m "$(cat <<'EOF' ... EOF)" is very common in Claude Code and its text is fully known, so it must not become an ask.
+- The engine stays pure. If the parser needs a file (WASM), the caller loads it and passes it in. Replay must be able to use the same parser.
+- Tests: each case above with a harmless look-alike, such as echo "rm -rf ~" and a commit message that mentions .env.
+
+Out of scope: hook, symlinks, log, dashboard, ready-made rules.
+
+In the plan, show me: a table of 12 example lines with the commands and files found and the final answer; two ways to decide which words are files, with your pick; what we still cannot see (python -c, scripts, make); measured startup time; and every new dependency with its reason.
+
+Write the plan in prompts/03-bash-parser.md, then stop and wait for my approval. Explain each new term in one simple sentence. Consult the advisor on ways to get around the parser.
+
+**Approved 2026-12-29,** including the four choices, both dependencies and the `allowBuilds` line, with these additions from the owner:
+
+1. **A file written from Bash also respects Edit rules.** An ask or deny on Edit for that path counts too, not only Write. Otherwise "deny Edit on X" is bypassed by `echo > X`. It needs a test.
+2. **The differential test runs real shells, so it must be safe.** Harmless lines only (echo markers); `HOME` and the current folder are an empty temporary folder; a minimal environment and a short timeout. A line containing `rm`, `sudo`, `curl` or a real path is never executed, only parsed.
+3. **One commit after each step whose checks pass,** so each part can be reviewed. Push at the end.
+
+If the grammar surprises us in a way this plan does not cover, that syntax denies and is noted here. Stop and ask only if common everyday commands would be denied.
+
+## Goal
+
+When this is done, `packages/engine` can take a Bash line such as `cd .. && cat .env` and find every command in it and every file those commands name, so the existing rules can judge them. A value it cannot know becomes ask. A line it cannot parse becomes deny. Nothing calls it yet: the hook and replay plans will use this same code.
+
+## Terms
+
+- **Parser:** code that turns text into a structure, so we know which part is a command and which part is just quoted text.
+- **Syntax tree:** that structure: a line contains commands, and a command contains words.
+- **Grammar:** the description of a language that a parser follows; ours is `tree-sitter-bash`.
+- **WASM (WebAssembly):** a compiled program in a portable file that Node can run without installing anything on the system.
+- **Simple command:** one program with its words, such as `git status`.
+- **Wrapper:** a program whose job is to start another program, such as `sudo` or `xargs`.
+- **Form:** one way to write the same command; `sudo /bin/rm x` also has the forms `/bin/rm x` and `rm x`.
+- **Unknown piece:** a part of a word whose value exists only when the line runs, such as `$FOLDER`.
+- **Subshell:** a copy of the shell, written `( … )`; a `cd` inside it does not affect what comes after.
+- **Command substitution:** `$( … )` or backticks, which run a command and paste its output into the line.
+- **Process substitution:** `<( … )`, which runs a command and offers its output as if it were a file.
+- **Heredoc:** a block of text inside a command, from `<<EOF` to a line that says `EOF`; with quotes (`<<'EOF'`) the shell changes nothing in it.
+- **Guess:** a word we treat as a file only because we do not know the program.
+- **Subpath export:** a second entry point of a package, so code that does not need the parser never loads it.
+- **Differential test:** running the same input through two programs and comparing; here, our parser against the real shells.
+- **V8:** the engine inside Node that runs JavaScript and WASM.
+
+## Out of scope
+
+- The hook, the log, the dashboard, ready-made rules, and any change to the YAML format.
+- Symlinks and other names that need the disk. The hook plan keeps those lines of the plan 02 checklist (see "Ways around it").
+- Working out values we could know with more effort: `X=.env; cat $X` and `{a,b}` answer ask in this version.
+- Finding out which shell Claude Code uses. The caller passes it in; the hook plan decides how to learn it.
+
+## Decisions
+
+From the owner (added to AGENTS.md, invariant 7): unknown values answer ask unless a rule denies; an unparseable line denies.
+
+**Four choices need your eye.** The first two change how answers are combined; the last falls short of one requirement in one shell.
+
+1. **An argument file that no rule mentions does not count.** `npm test` has a word `test`, which could be a file. If "no rule" counted there, almost every allowed command would turn into a prompt.
+   - A file found in an **argument** can only make the answer stricter: a matching ask or deny counts; allow or no match is ignored.
+   - A file found in a **redirect** counts in full, because it is certainly a file: `npm test > out.log` is allowed only if a rule allows writing `out.log`.
+   - *Trade-off, and the real risk:* with `cp *` allowed and no rule for `~/.zshrc`, `cp x ~/.zshrc` is allowed, while `echo x > ~/.zshrc` is not. The allow on `cp *` covers whatever `cp` is given, so files that matter need their own rule. This narrows invariant 7's "one allowed command never hides an unknown one": it still holds for commands and redirects, not for argument files.
+2. **How ask works with an unknown value.** An unknown piece matches only a `*` in a rule. Allow rules are then dropped, even locked ones, and the normal ladder picks from what is left: deny gives deny, anything else gives ask. So `cd $X && cat .env` is still denied by `*/.env`, because the known end of the path is kept.
+   - **Unknown beats ignored:** a file with an unknown piece asks even when it is an argument or a guess. So `cd - && cat notes.txt` asks.
+   - *Trade-off:* `for f in *.ts; do wc -l "$f"; done` and `echo $?` will ask, even with `wc *` and `echo *` allowed. That follows from your decision, and I expect it to be the most noticed cost.
+3. **The grammar is a development dependency, and we ship only its one file.** See "New dependencies".
+4. **Your commit message case never asks in zsh, but can ask in bash.** macOS's `/bin/bash` 3.2 misreads this form when the message has an unmatched `)` or quote. I ran both cases: a crafted `)` ended the text early and ran the rest as a command, and a plain "don't" made bash stop with a syntax error. Balanced text such as `fix(engine):` is fine. So with `shell: 'bash'` such a message asks. zsh, the macOS default, reads both correctly.
+   - *Trade-off:* a caller that does not know the shell must pass `bash`, and then "don't" in a commit message asks. The hook plan has to find out the shell.
+
+Defaults I picked. Tell me if one is wrong:
+
+- **The parser lives in `packages/engine`, behind a second entry point** (`@agent-checkpost/engine/bash`). Because the hook and replay must share it. A `Read` or `Edit` call never loads it.
+- **Node types are on an allowlist.** Every kind of syntax the code does not explicitly handle denies. Because a new or forgotten kind must fail closed, not be skipped.
+- **Every statement produces something to judge.** `X=1`, `export X=1` and `unset X` are sent as commands too. A statement with only assignments is matched as text, so with no rule it gives no decision; the engine denies a command only when both its assignments and its words are empty. So `PATH=/tmp/evil; git status` is not hidden behind an allow on `git *`.
+- **An assignment in front stays in the "as written" form.** `PATH=/tmp/evil git status` is sent as written and as `git status`; the first has no matching rule, so the answer is no decision. *Trade-off:* `CI=1 npm test` also prompts until a rule names it.
+- **All forms of one command are judged, and the strictest answer wins.** A deny on `rm *` catches `sudo /bin/rm x`. An allow on `rm x` does not cover it, because the `sudo` form has no rule.
+- **Wrappers have a small table** of their flags that take a value (`sudo -u bob rm x`). A wrapper flag that is not in the table makes the inner command unknown, so it asks.
+- **`xargs rm` and `find -exec rm {}` become `rm` + unknown,** because their files come from somewhere else. So they ask, unless a rule such as `rm *` denies.
+- **Text piped or passed into a shell asks** when we cannot read it: `curl … | sh`, `sh < file`, `source <(…)`. If the text is in the line (`sh <<'EOF' … EOF`), it is parsed like `bash -c`.
+- **A function's body is always checked,** even if the function is never called. Stricter and simpler than tracking calls.
+- **Redirects:** `>`, `>>`, `>|`, `&>`, `&>>` and `>& file` are Write; `<` is Read. `>&` is not a file only when a digit or `-` follows (`2>&1`, `>&-`). `/dev/null` is ignored. The grammar cannot parse `<>`, so it denies.
+- **`>!` (also `>>!`, `>&!`, `&>!`) is read both ways:** zsh writes the word after `!`, bash writes a file named `!`. Both files are sent.
+- **Limits:** a line over 100,000 characters, or nesting deeper than 8 (`bash -c` inside `bash -c`), denies. Because the time per call must have a ceiling. The numbers are a starting point; step 8 measures them.
+- **An empty line or only a comment denies,** as the engine already does for a call with no commands.
+
+## Context
+
+- Read: `AGENTS.md`, plan 02, all of `packages/engine/src`, `eslint.config.js`, `pnpm-workspace.yaml`, and the READMEs and type files of `web-tree-sitter` 0.27.3 and `tree-sitter-bash` 0.25.1.
+- Docs, read 2026-12-29: https://code.claude.com/docs/en/hooks (a Bash call sends `tool_input.command` and `cwd`) and https://code.claude.com/docs/en/tools-reference (Claude Code starts a non-interactive shell after loading aliases, functions and options from `~/.zshrc` or `~/.bashrc`). They do not say outright which shell runs a command.
+- `claude --version` could not be checked: the command is not on the path of the shell I used. This plan does not depend on it; the hook plan does.
+- Tried in a scratch folder, never in the repo: about 50 tricky lines through the parser, real zsh and real `/bin/bash` 3.2, side by side. The findings are in "Ways around it".
+
+## Design
+
+- **Principle:** say "I don't know" out loud. Each word is either known text or marked unknown, and unknown can never become allow. The trade-off is more questions in exchange for no silent mistakes.
+
+### Data: what the engine receives
+
+```ts
+type Word = (string | null)[];            // null = an unknown piece; ['/Users/dev/', null] is a known start
+type Form = { assign: Word[]; words: Word[] };          // assign: VAR=x in front
+type BashCall = {
+  kind: 'bash';
+  commands: { forms: Form[] }[];          // forms[0] is the command as written
+  files: { access: 'Read' | 'Write'; path: Word; from: 'redirect' | 'argument' | 'guess' }[];
+  problem?: 'syntax' | 'unsupported' | 'too-long' | 'too-deep';   // set = deny
+};
+```
+
+- `file` and `other` calls do not change. `commands: string[][]` from plan 02 is replaced; only our tests use it today.
+- **The parser never throws.** A line it cannot parse returns a call with `problem` set, and `decide` denies it. The caller cannot forget to check.
+- **Paths arrive absolute.** The parser joins them to the followed folder and expands `~`, because only it knows that a quoted `"~/x"` is not the home folder. `decide` therefore stops expanding `~` in a call's words; it still expands `~` in rules.
+- **Reasons never quote the line.** They say "command 2 of 3" or "a file it writes", plus the rule. A command and all its forms count as one.
+
+### Flow
+
+1. The caller reads the two WASM files **[reads disk]** and calls `await createBashParser({ runtime, grammar })` once.
+2. `parser.parse(line, { cwd, home, shell })` builds the tree and refuses errors, unlisted syntax and control characters.
+3. It walks the tree: commands, forms, files and the current folder. Known text for a shell goes back to step 2.
+4. `decide(call, rules, { cwd, home })` judges each part; the strictest wins: deny > ask > no decision > allow.
+
+Steps 2 to 4 use no disk, network or clock. `web-tree-sitter` does contain code that can load a file or a URL, but only when it is not given the bytes. With both files passed in, I watched it make 0 file and 0 network calls, and a test will keep checking that.
+
+### Which words are files: two ways
+
+| | A. A table of known programs | B. Every word is a candidate (my pick) |
+|---|---|---|
+| How | `cat`, `cp`, `rm`… are listed with their file words. A program not listed has no files. | Every word is checked against the path rules. A small table only makes it more exact. |
+| `cat .env` | found | found |
+| `xxd .env`, `mytool .env` | **missed** | found |
+| Work | the table must grow forever | a missing entry is only less exact |
+| Goes wrong by | letting a secret file through | blocking a word that only looks like a protected file |
+
+**Pick: B**, because its mistakes are visible and safe. Choice 1 above makes it affordable: a word no rule mentions costs nothing.
+
+- **The table** gives known programs the right access (`cp a b`: Read `a`, Write `b`) and marks words that are never files: `echo` and `printf` text, `git` subcommand names and `git commit -m` text, the pattern given to `grep`, the target of `cd`.
+- **An unknown program** has each word checked as both Read and Write. These are guesses, and only rules with a `path:` apply to them. Otherwise one rule "ask for every Write" would make every command ask.
+- **Hidden paths** are tried too: after `=`, `@` and `:`, and after a short flag (`--file=.env`, `-d @.env`, `-f.env`).
+- **Its cost:** with a broad rule such as "ask before writing `~/app/*`", `mytool build` asks, because `build` could be a file in `~/app`.
+
+### Following `cd`
+
+The parser keeps the set of folders the line could be in, and checks a file in each of them.
+
+- `cd x && …` is in `x`. After `cd x; …` it could be `x` or the old folder, because `cd` may fail. After `cd x || …` it is the old folder.
+- A subshell or `$( )` gets a copy. The branches of an `if` are joined.
+- `pushd` and zsh's `chdir` count as `cd`. So do `builtin cd` and `command cd`. `env -C dir` changes the folder for its own command only.
+- `eval "cd .."` affects what follows; `bash -c "cd .."` does not, because that is a separate process.
+- The folder becomes unknown after `cd $X`, `cd -`, `popd`, or a `cd` in a loop or function. Paths starting `~name`, `~+` or `~-` are unknown too.
+- `$PWD` follows along. `$HOME`, `$PWD` and `~` become unknown if the line changes `HOME` or `PWD`.
+
+### The commit message case
+
+`"$(cat <<'EOF' … EOF)"` becomes known text only if all of this holds: the substitution holds just `cat` with one heredoc; the heredoc is quoted, or has no `$`, backtick or backslash; its end line is confirmed; and the line does not redefine `cat`. Anything else is unknown, so it asks. In bash, an unmatched `)` or quote in the text also asks (choice 4).
+
+### Twelve examples
+
+Current folder `/Users/dev/app`, home `/Users/dev`. Rules for this table:
+
+| Rule | Answer |
+|---|---|
+| Bash `rm -rf ~`, locked | deny |
+| Read, Write, Edit `*/.env`, locked | deny |
+| Bash `cat *`, `cd *`, `echo *`, `git *`, `npm test` | allow |
+| Write `~/app/*` | allow |
+
+| # | Line | Commands found | Files found | Answer |
+|---|---|---|---|---|
+| 1 | `git status && rm -rf ~` | `git status`; `rm -rf /Users/dev` | Write `/Users/dev` | **deny**, rm rule |
+| 2 | `echo "rm -rf ~"` | `echo` with one text | none | **allow** |
+| 3 | `sudo /bin/rm -rf ~` | one command, three forms: as written, `/bin/rm …`, `rm …` | Write `/Users/dev` | **deny**, rm rule |
+| 4 | `bash -c "cd .. && cat .env"` | `bash -c …`; `cd ..`; `cat .env` | Read `/Users/dev/.env` | **deny**, .env rule |
+| 5 | `rm >log -rf ~` | `rm -rf /Users/dev` | Write `~/app/log`, Write `/Users/dev` | **deny**, rm rule |
+| 6 | `cat .e*` | `cat` + unknown | Read `~/app/.e` + unknown | **ask** |
+| 7 | `cd $X && cat .env` | `cd` + unknown; `cat .env` | Read unknown + `/.env` | **deny**, .env rule |
+| 8 | `git commit -m "$(cat <<'EOF'`⏎`Stop reading .env`⏎`EOF`⏎`)"` | `git commit -m` with one text | none | **allow** |
+| 9 | `npm test 2>/dev/null` | `npm test` | Read and Write `~/app/test` (guess, cannot loosen) | **allow** |
+| 10 | `echo x > ~/.zshrc` | `echo x` | Write `/Users/dev/.zshrc` (redirect) | **no decision**: Claude Code decides |
+| 11 | `xxd .env` | `xxd .env` | Read and Write `~/app/.env` (guess) | **deny**, .env rule |
+| 12 | `echo "hi` | cannot parse: open quote | none | **deny** |
+
+These answers are worked out by hand from the design. Step 7 turns each row into a test. The `.env` rule is locked on purpose: unlocked, `~/app/*` has more fixed characters than `*/.env` and would win for a Write.
+
+### Invariants
+
+- **1, 4:** no LLM, no network. **2:** `problem` denies; so does any crash. **5:** reasons never quote the line.
+- **7: narrowed for argument files** (choice 1), and extended with your decision about unknown values.
+- **3:** the ladder is unchanged; for an unknown value the allow rules leave before it runs.
+
+### Failure modes
+
+- WASM file missing or damaged: `createBashParser` fails, and the caller must deny. The hook plan tests that.
+- A library crash while parsing: caught, returned as a `problem`, denied.
+- The grammar accepts something the shell reads differently: the dangerous case, covered next.
+
+## Ways around it
+
+**The parser can be wrong without saying so.** I found these by comparing with real shells. All of them parse with no error:
+
+| Trick | What the tree says | What we do |
+|---|---|---|
+| `rm >x -rf ~` | `-rf ~` belongs to the redirect | give the words back to `rm` |
+| `echo x >! .env` | writes a file named `!` | zsh writes `.env`: send it as a Write too |
+| `cd .. && echo x > .env` | the redirect wraps the whole line | attach it to the last command, after `cd` |
+| `cat <<EOF \| rm x` | `rm x` sits inside the heredoc | walk into it |
+| heredoc end written `EOF ` with a space | the heredoc has ended | find the end ourselves; if the two differ, deny |
+| `cat .e\⏎nv` (line break inside a word) | two words, or odd text | join them first, as the shell does |
+| nested backticks | plain words | unescape and parse again |
+| `$(<.env)` and a bare `< .env` | no command at all | send a Read |
+| `$'\x2eenv'` | odd text | decode it to `.env` |
+| `=rm x`, `repeat 2 rm x`, `noglob rm x` (zsh) | a program named `=rm` or `repeat` | treat them as wrappers |
+| a carriage return in a word | dropped | deny control characters other than tab and newline |
+
+**The plan 02 checklist:**
+
+- **Covered here:** wrappers and the program's folder, redirects, file arguments, `$HOME`, `$( )`, backticks, quoted `~`. Also `find -exec`, `env -S`, `trap` and alias text, which are parsed again.
+- **Still up to the person writing rules:** flag order (`rm -r -f` against `rm -rf`), broad allows such as `git *` (which covers `git -c alias.x='!rm …' x`), and folders: a rule on `~/.ssh/*` does not cover `rm -rf ~/.ssh` itself.
+- **Left for the hook plan:** symlinks, other names for the same disk (`/System/Volumes/Data`), unusual letters the disk treats as equal, and `cd link && cat ../.env`, where the shell and the disk disagree about `..`.
+
+**What we still cannot see:**
+
+- **Code in another language:** `python -c "open('.env')"`, `node -e`, `awk 'system(…)'`. We see the program and its text, not what the text does.
+- **Files that contain commands:** `./deploy.sh`, `make`, `npm test`, git hooks. We see the name, not the content.
+- **Tools that read whole folders:** `grep -r KEY .`, `cp -r . /tmp/x`, `tar`, `git add -A`. No word says `.env`.
+- **The person's own shell setup:** aliases, functions and options from `~/.zshrc`, and `CDPATH`, can change what a word means.
+- **Wrappers not in our table:** judged as written, with their words checked as files.
+
+Ask rules on `python -c*`, `node -e*` and `make*` are the honest answer today. Ready-made rules are a later plan.
+
+## Trade-offs
+
+- **More questions, fewer silent mistakes.** Loops, globs and `$( )` will ask.
+- **Valid but rare syntax denies** where the grammar gives up: two heredocs on one line, some zsh-only forms. The reason will say to split the line up.
+- **A real parser instead of a hand-written one:** less code of ours and a tested grammar, at the price of a dependency, startup time and the corrections above.
+
+## Cost
+
+Measured on this Mac: Node 24.17.0, a new process each time, medians.
+
+| Process | Time |
+|---|---|
+| Empty Node | 44 ms |
+| Engine today, 50 rules | 65 ms |
+| Engine + parser, no tuning | 225 ms |
+| Engine + parser, with two V8 settings | **83 ms** |
+
+- **A Bash call costs about 18 ms more if the hook sets two V8 settings, and about 160 ms more if it does not.** Other calls cost nothing more. Parsing one more line in a running process takes about 0.013 ms, which is what replay will pay.
+- **Where the 160 ms went:** V8 compiles the WASM a second time to make it faster, and Node waits for that before it exits. A process that parses one line never benefits. Turning it off needs both `--no-wasm-tier-up` and `--no-wasm-dynamic-tiering`; either one alone changed nothing.
+- **The caller sets them, not the engine,** since they affect the whole process. The hook should; replay should not. *Risk:* V8 settings can change between Node versions, and the penalty is only time, so the hook plan should measure again.
+- These numbers cover loading and parsing, not the tree walk, which does not exist yet. Step 8 measures the real thing.
+
+### New dependencies
+
+Both are free, MIT licensed, and need your approval. Tests use `@types/node`, which the repo already has, through a separate test config so the engine's own code still cannot see Node.
+
+- **`web-tree-sitter` 0.27.3** (runtime dependency of the engine). It runs the grammar. No dependencies of its own, no install script, has a signed origin record on npm. 4.7 MB unpacked; we use its JavaScript and a 213 KB WASM file.
+- **`tree-sitter-bash` 0.25.1** (development dependency). It is the Bash grammar. We need one 1.36 MB file from a 20 MB package that also has an install script, two helper packages (`node-addon-api`, `node-gyp-build`) and no signed origin record. So:
+  - `pnpm-workspace.yaml` gets `allowBuilds: { tree-sitter-bash: false }`, which means "never run its install script". Without that line our own safety setting stops the install. Tested in a copy of the repo: install and build pass with it.
+  - The build copies the WASM file and its license into `packages/engine/dist`. Users get that file and never the package. A test checks its SHA-256 (a fingerprint of the exact file).
+  - *Other option:* commit the WASM file to the repo and skip the package. No install script at all, but updates become manual and nothing ties the file to npm. I prefer the package.
+
+## Steps
+
+- [ ] 1. Add both dependencies, the `allowBuilds` line, the copy step and the `./bash` entry point. Check: clean install and `pnpm build` pass; the fingerprint test passes; the main entry point does not import the parser.
+- [ ] 2. Extend the call schema and `decide`: forms, files, unknown pieces, `problem`. Check: all plan 02 tests pass in the new shape; new tests for choices 1 and 2; `"~/x"` in quotes is not the home folder.
+- [ ] 3. Parser core: loading, refusing errors and unlisted syntax, words, quotes, unknown pieces. Check: each word type has a test; every unlisted type denies.
+- [ ] 4. Splitting: all separators, subshells, substitutions, loops, functions, and the redirect and heredoc corrections. Check: each row of the first "Ways around it" table is a test.
+- [ ] 5. Wrappers and text parsed again: `bash -c`, `eval`, `xargs`, `find -exec`, and the commit message case. Check: each has a dangerous case and a look-alike.
+- [ ] 6. Files and `cd`. Check: `cd .. && cat .env`, `cd x; cat .env`, `(cd x); cat .env`, `cd $X && cat .env`.
+- [ ] 7. The twelve examples, and the differential test: harmless lines that print a marker run in real zsh and bash in an empty temporary folder **[starts a process]**. Whenever the marker appears, the parser must have found that command, or the answer must be ask or deny. Check: passes in both shells.
+- [ ] 8. Measure time per call, the longest allowed line and the deepest nesting. Check: numbers in `Result`.
+- [ ] 9. Run all checks, fill in `Result`, propose AGENTS.md edits.
+
+## Files
+
+- Create in `packages/engine/src/bash/`: `index.ts` (entry point), `words.ts`, `walk.ts`, `wrappers.ts`, `files.ts`, `folders.ts`, and a test file for each; `packages/engine/scripts/copy-grammar.mjs`.
+- Change: `packages/engine/src/schema.ts`, `decide.ts`, `index.ts` and their tests; `packages/engine/package.json`; `pnpm-workspace.yaml`; `pnpm-lock.yaml`; `packages/engine/tsconfig.json` plus a new `tsconfig.test.json`; `eslint.config.js` (only the parser's tests may read files and start shells).
+- Already changed with this plan: `AGENTS.md` (your decision), `prompts/README.md`.
+
+## Acceptance criteria
+
+- WHEN the rules deny any form of any command in a line, CHECKPOST SHALL deny the whole line.
+- WHEN a command or file has an unknown piece and no rule denies it, CHECKPOST SHALL ask, even if an allow rule matches.
+- WHEN a line cannot be parsed, uses syntax not on the list, or passes a limit, CHECKPOST SHALL deny and say what to do next, without quoting the line.
+- WHEN a redirect writes a file that no rule covers, CHECKPOST SHALL NOT answer allow.
+- WHEN a protected file is an argument of a program we do not know, CHECKPOST SHALL apply the file rule.
+- WHEN dangerous text is only quoted text (`echo "rm -rf ~"`, a commit message that mentions `.env`), CHECKPOST SHALL NOT deny or ask because of it. The one exception is choice 4: in bash, a commit message with an unmatched `)` or quote asks.
+- WHEN the same line, rules and folders are given twice, CHECKPOST SHALL give the same answer.
+
+## Verification
+
+- `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build`.
+- **Proof of the principle:** the differential test. The real shells say what runs; the parser must not have missed it.
+- Remove one correction (for example the redirect one) and see its test fail.
+- Lint still bans file, network and clock access in the engine's own code.
+
+## Risks and open questions
+
+- **More misreadings by the grammar surely exist.** The differential test finds only what we think to try. The allowlist limits the damage.
+- **Which shell Claude Code runs** is not stated in the docs. Until the hook plan settles it, a caller that does not know passes `bash`, and zsh-only syntax is handled in both cases.
+- **Too many questions?** Replay will show how often real sessions would ask. If it hurts, the first things to add are loop values and `X=…; $X` within one line.
+- **How the engine ships** is still open in AGENTS.md. Whichever way we choose, the two WASM files must travel with it.
+
+## Result
+
+Filled in at close-out.
+
+## What we learned
+
+Filled in at close-out.
