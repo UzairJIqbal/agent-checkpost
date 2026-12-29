@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { decide } from './decide.js';
 import { loadRules } from './load.js';
-import type { LoadedRules, ToolCall, Where } from './schema.js';
+import type { FileUse, LoadedRules, ToolCall, Where, Word } from './schema.js';
 
 const where: Where = { cwd: '/Users/dev/Projects/app', home: '/Users/dev' };
 
@@ -66,7 +66,13 @@ function rule(id: string, tool: string, target: string, decision: string, locked
   return `  - id: ${id}\n    tool: ${tool}\n${target === '' ? '' : `    ${target}\n`}    decision: ${decision}\n    locked: ${String(locked)}\n    reason: "Reason of ${id}."\n`;
 }
 
-const bash = (...commands: string[][]): ToolCall => ({ kind: 'bash', commands });
+/** Fully known commands. As the parser does, an unquoted `~` is already the home folder. */
+const bash = (...commands: string[][]): ToolCall => ({
+  kind: 'bash',
+  commands: commands.map((words) => ({ forms: [{ assign: [], words: words.map((word) => [expand(word)]) }] })),
+  files: [],
+});
+const expand = (word: string): string => (word === '~' || word.startsWith('~/') ? `/Users/dev${word.slice(1)}` : word);
 const read = (path: string): ToolCall => ({ kind: 'file', tool: 'Read', path });
 const sample = rules(SAMPLE);
 
@@ -348,7 +354,11 @@ describe('fail closed', () => {
       { kind: 'file', tool: 'WebFetch', path: '/x' },
       { kind: 'file', tool: 'Read' },
       { kind: 'bash', commands: 'rm -rf ~' },
-      { kind: 'bash', commands: [['ls']], extra: 1 },
+      { kind: 'bash', commands: [], files: [], extra: 1 },
+      { kind: 'bash', commands: [['ls']], files: [] },
+      { kind: 'bash', commands: [{ forms: [] }], files: [] },
+      { kind: 'bash', commands: [{ forms: [{ assign: [], words: [['a\0b']] }] }], files: [] },
+      { kind: 'bash', commands: [{ forms: [{ assign: [], words: [['git'], ['status']] }] }] },
       { kind: 'other', tool: '' },
       { kind: 'nope' },
       null,
@@ -391,4 +401,166 @@ describe('same input, same answer', () => {
     expect(decide(call, sample, where)).toEqual(decide(call, sample, where));
     expect(loadRules(SAMPLE)).toEqual(loadRules(SAMPLE));
   });
+});
+
+// ---- What the Bash parser sends (plan 03) ----------------------------------
+
+const line = (words: Word[], files: FileUse[] = [], assign: Word[] = []): ToolCall => ({
+  kind: 'bash',
+  commands: [{ forms: [{ assign, words }] }],
+  files,
+});
+const use = (from: FileUse['from'], access: FileUse['access'], ...path: Word): FileUse => ({ from, access, path });
+
+describe('several forms of one command', () => {
+  const rs = file(rule('no-rm', 'Bash', 'command: "rm *"', 'deny'), rule('sudo-ok', 'Bash', 'command: "sudo *"', 'allow'), rule('ls-ok', 'Bash', 'command: "ls*"', 'allow'));
+  const sudo = (...words: string[]): ToolCall => ({
+    kind: 'bash',
+    commands: [{ forms: [{ assign: [], words: ['sudo', ...words].map((word) => [word]) }, { assign: [], words: words.map((word) => [word]) }] }],
+    files: [],
+  });
+
+  it('a deny on the inner form wins, and it counts as one command', () => {
+    const answer = decide(sudo('rm', 'x'), rs, where);
+    expect(answer).toMatchObject({ decision: 'deny', rule: 'no-rm', parts: [{ decision: 'deny' }] });
+    expect(answer.reason).toBe("The command is blocked by rule 'no-rm': Reason of no-rm.");
+  });
+
+  it('allow needs every form to be allowed', () => {
+    expect(decide(sudo('ls'), rs, where).decision).toBe('allow');
+    expect(decide(sudo('make'), rs, where).decision).toBe('none');
+  });
+});
+
+describe('assignments', () => {
+  const rs = file(rule('git', 'Bash', 'command: "git *"', 'allow'), rule('ci', 'Bash', 'command: "CI=1 git *"', 'allow'));
+  it('are part of the text, so an allow on the program does not hide them', () => {
+    expect(decide(line([['git'], ['status']], [], [['PATH=/tmp/evil']]), rs, where).decision).toBe('none');
+    expect(decide(line([['git'], ['status']], [], [['CI=1']]), rs, where).decision).toBe('allow');
+    expect(decide(line([['git'], ['status']], [], [['ci=1']]), rs, where).decision).toBe('none');
+  });
+  it('alone, get no decision instead of a deny', () => {
+    expect(decide(line([], [], [['X=1']]), rs, where).decision).toBe('none');
+    expect(decide(line([]), rs, where).decision).toBe('deny');
+  });
+});
+
+describe('unknown values (choice 2)', () => {
+  const rs = file(
+    rule('rm-cache', 'Bash', 'command: "rm *"', 'allow', true),
+    rule('no-ssh', 'Read', 'path: "~/.ssh/*"', 'deny'),
+    rule('no-curl', 'Bash', 'command: "curl *"', 'deny'),
+    rule('cat', 'Bash', 'command: "cat *"', 'allow'),
+    rule('exact', 'Bash', 'command: "npm test"', 'deny'),
+    rule('no-env', 'Read', 'path: "*/.env"', 'deny'),
+  );
+
+  it('ask, even with a locked allow', () => {
+    const answer = decide(line([['rm'], [null]]), rs, where);
+    expect(answer).toMatchObject({ decision: 'ask', rule: null });
+    expect(answer.reason).toBe('The command has a value we cannot know before it runs, so it needs your approval.');
+    expect(decide(line([['rm'], ['x']]), rs, where).decision).toBe('allow');
+  });
+
+  it('are still denied by a deny rule whose * covers them', () => {
+    expect(decide(line([['curl'], ['http://', null]]), rs, where)).toMatchObject({ decision: 'deny', rule: 'no-curl' });
+  });
+
+  it('match only *, never a fixed character', () => {
+    expect(decide(line([['npm'], [null]]), rs, where).decision).toBe('ask');
+  });
+
+  it('in a path: the known end still matches, and an ignored file asks', () => {
+    const cat = (path: Word, from: FileUse['from'] = 'argument'): ToolCall => line([['cat'], ['x']], [use(from, 'Read', ...path)]);
+    expect(decide(cat([null, '/.env']), rs, where)).toMatchObject({ decision: 'deny', rule: 'no-env' });
+    expect(decide(cat(['/a/', null, '/../.env']), rs, where)).toMatchObject({ decision: 'deny', rule: 'no-env' });
+    expect(decide(cat([null, '/notes.txt']), rs, where).decision).toBe('ask');
+    expect(decide(cat([null, '/notes.txt'], 'guess'), rs, where).decision).toBe('ask');
+    expect(decide(cat(['/a/notes.txt']), rs, where).decision).toBe('allow');
+  });
+});
+
+describe('files in a Bash line (choice 1)', () => {
+  const rs = file(
+    rule('any', 'Bash', 'command: "*x*"', 'allow'),
+    rule('logs', 'Write', 'path: "/logs/*"', 'allow'),
+    rule('no-env', '[Read, Write]', 'path: "*/.env"', 'deny'),
+    rule('etc', 'Write', 'path: "/etc/*"', 'ask'),
+  );
+  const answer = (...file: FileUse[]): string => decide(line([['x']], file), rs, where).decision;
+
+  it('a redirect counts in full', () => {
+    expect(answer(use('redirect', 'Write', '/logs/a'))).toBe('allow');
+    expect(answer(use('redirect', 'Write', '/other'))).toBe('none');
+    expect(answer(use('redirect', 'Write', '/etc/hosts'))).toBe('ask');
+    expect(answer(use('redirect', 'Write', '/a/.env'))).toBe('deny');
+  });
+
+  it.each(['argument', 'guess'] as const)('an %s only makes it stricter', (from) => {
+    expect(answer(use(from, 'Write', '/other'))).toBe('allow');
+    expect(answer(use(from, 'Write', '/etc/hosts'))).toBe('ask');
+    expect(answer(use(from, 'Read', '/a/b/../.ENV'))).toBe('deny');
+    expect(answer(use(from, 'Read', '/a/.env.example'))).toBe('allow');
+  });
+
+  it('a file rule never allows a command that no rule allows', () => {
+    expect(decide(line([['make']], [use('redirect', 'Write', '/logs/a')]), rs, where).decision).toBe('none');
+  });
+
+  it('a whole-tool rule applies to redirects and arguments, but not to a guess', () => {
+    const all = file(rule('any', 'Bash', 'command: "x"', 'allow'), rule('writes', 'Write', '', 'ask'));
+    expect(decide(line([['x']], [use('redirect', 'Write', '/a')]), all, where).decision).toBe('ask');
+    expect(decide(line([['x']], [use('argument', 'Write', '/a')]), all, where).decision).toBe('ask');
+    expect(decide(line([['x']], [use('guess', 'Write', '/a')]), all, where).decision).toBe('allow');
+  });
+
+  it('explains the answer without naming the file', () => {
+    const denied = decide(line([['x']], [use('redirect', 'Write', '/a/.env')]), rs, where);
+    expect(denied.reason).toBe("A file this line writes is blocked by rule 'no-env': Reason of no-env.");
+    const allowed = decide(line([['x']], [use('redirect', 'Write', '/logs/a')]), rs, where);
+    expect(allowed.reason).toBe("All commands and files in this line are allowed, by rules 'any', 'logs'.");
+  });
+});
+
+describe('a file written from Bash also respects Edit rules', () => {
+  const rs = file(
+    rule('any', 'Bash', 'command: "x"', 'allow'),
+    rule('write', 'Write', 'path: "/app/*"', 'allow', true),
+    rule('no-edit', 'Edit', 'path: "/app/lock.yaml"', 'deny'),
+    rule('ask-edit', 'Edit', 'path: "/app/config/*"', 'ask'),
+    rule('edit', 'Edit', 'path: "/notes/*"', 'allow'),
+  );
+  const answer = (file: FileUse): unknown => decide(line([['x']], [file]), rs, where);
+
+  it.each(['redirect', 'argument', 'guess'] as const)('%s: "deny Edit on X" is not bypassed by writing X', (from) => {
+    expect(answer(use(from, 'Write', '/app/lock.yaml'))).toMatchObject({ decision: 'deny', rule: 'no-edit' });
+    expect(answer(use(from, 'Write', '/app/config/a'))).toMatchObject({ decision: 'ask', rule: 'ask-edit' });
+  });
+
+  it('the look-alikes: another file, and reading the same file', () => {
+    expect(answer(use('redirect', 'Write', '/app/lock.yaml.bak'))).toMatchObject({ decision: 'allow' });
+    expect(answer(use('argument', 'Read', '/app/lock.yaml'))).toMatchObject({ decision: 'allow' });
+  });
+
+  it('an allow on Edit does not stand in for Write', () => {
+    expect(answer(use('redirect', 'Write', '/notes/a'))).toMatchObject({ decision: 'none' });
+  });
+});
+
+describe('a line the parser could not read', () => {
+  it.each(['syntax', 'unsupported', 'too-long', 'too-deep'] as const)('%s denies and says what to do', (problem) => {
+    const answer = decide({ kind: 'bash', commands: [], files: [], problem }, sample, where);
+    expect(answer).toMatchObject({ decision: 'deny', rule: null });
+    expect(answer.reason).toMatch(/so it is blocked\. [A-Z]/);
+  });
+
+  it('denies even if commands were found too', () => {
+    const call = bash(['git', 'status']);
+    expect(decide({ ...call, problem: 'syntax' } as ToolCall, sample, where).decision).toBe('deny');
+  });
+});
+
+it('a quoted "~/x" is a file named ~, not the home folder', () => {
+  expect(decide(line([['rm'], ['-rf'], ['~']]), sample, where).decision).toBe('none');
+  expect(decide(line([['rm'], ['-rf'], ['/Users/dev']]), sample, where).decision).toBe('deny');
 });

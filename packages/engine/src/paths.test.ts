@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { matches } from './match.js';
-import { checkRulePath, normalizeCallPath, normalizeFolder, normalizeRulePath } from './paths.js';
+import { matches, UNKNOWN } from './match.js';
+import { checkRulePath, normalizeAbsolute, normalizeCallPath, normalizeFolder, normalizeRulePath } from './paths.js';
 
 const cwd = '/Users/dev/Projects/app';
 const home = '/Users/dev';
@@ -78,4 +78,22 @@ describe('normalizeFolder', () => {
     expect(normalizeFolder('/Users/dev/')).toBe('/Users/dev');
     expect(normalizeFolder('/')).toBe('/');
   });
+});
+
+describe('normalizeAbsolute, for paths with an unknown piece', () => {
+  it('keeps the known start and end', () => {
+    expect(normalizeAbsolute(`/a/./b/../${UNKNOWN}/.env`)).toBe(`/a/${UNKNOWN}/.env`);
+    expect(normalizeAbsolute(`${UNKNOWN}/x/../.env`)).toBe(`${UNKNOWN}/.env`);
+    expect(normalizeAbsolute('/a/..')).toBe('/');
+  });
+
+  it('forgets what comes before an unknown followed by ..', () => {
+    // `$X` could be `b/c`, so `/a/$X/../.env` is not certainly `/a/.env`.
+    expect(normalizeAbsolute(`/a/${UNKNOWN}/../.env`)).toBe(`${UNKNOWN}/.env`);
+    expect(normalizeAbsolute(`/a/${UNKNOWN}/../../../.env`)).toBe(`${UNKNOWN}/.env`);
+  });
+});
+
+it('a tool call path with a NUL character is refused', () => {
+  expect(call(`/a${UNKNOWN}/.env`)).toBeNull();
 });

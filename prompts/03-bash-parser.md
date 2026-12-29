@@ -277,7 +277,7 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 ## Steps
 
 - [x] 1. Add both dependencies, the `allowBuilds` line, the copy step and the `./bash` entry point. Check: clean install and `pnpm build` pass; the fingerprint test passes; the main entry point does not import the parser.
-- [ ] 2. Extend the call schema and `decide`: forms, files, unknown pieces, `problem`. Check: all plan 02 tests pass in the new shape; new tests for choices 1 and 2; `"~/x"` in quotes is not the home folder.
+- [x] 2. Extend the call schema and `decide`: forms, files, unknown pieces, `problem`. Check: all plan 02 tests pass in the new shape; new tests for choices 1 and 2; `"~/x"` in quotes is not the home folder.
 - [ ] 3. Parser core: loading, refusing errors and unlisted syntax, words, quotes, unknown pieces. Check: each word type has a test; every unlisted type denies.
 - [ ] 4. Splitting: all separators, subshells, substitutions, loops, functions, and the redirect and heredoc corrections. Check: each row of the first "Ways around it" table is a test.
 - [ ] 5. Wrappers and text parsed again: `bash -c`, `eval`, `xargs`, `find -exec`, and the commit message case. Check: each has a dangerous case and a look-alike.

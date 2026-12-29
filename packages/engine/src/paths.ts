@@ -6,26 +6,41 @@
 // letters), because the default macOS disk ignores case and treats two Unicode
 // spellings of a name as one.
 
+import { UNKNOWN } from './match.js';
+
 export type PathResult = { ok: true; path: string } | { ok: false; why: string };
 
 /** Drop empty parts and `.`, and let `..` remove the part before it (never above `/`). */
 function collapse(parts: string[]): string[] {
-  const out: string[] = [];
+  let out: string[] = [];
   for (const part of parts) {
     if (part === '' || part === '.') continue;
-    if (part === '..') out.pop();
+    // An unknown part may hold any number of folders, so after `$X/..` nothing before it is certain.
+    if (part === '..' && out.at(-1)?.includes(UNKNOWN) === true) out = [UNKNOWN];
+    else if (part === '..') out.pop();
     else out.push(part);
   }
   return out;
 }
 
-function compareForm(path: string): string {
+/** The form paths are compared in. */
+export function compareForm(path: string): string {
   return path.normalize('NFC').toLowerCase();
 }
 
 /** Normalize an absolute folder (the current or home folder). Case is kept. */
 export function normalizeFolder(folder: string): string {
   return '/' + collapse(folder.split('/')).join('/');
+}
+
+/**
+ * Normalize a path that is absolute, or whose start is unknown. Case is kept.
+ * `/a/$X/../b` becomes unknown + `/b`: the text before the unknown may not hold.
+ */
+export function normalizeAbsolute(path: string): string {
+  const parts = collapse(path.split('/'));
+  const rooted = path.startsWith('/') && !(parts[0] === UNKNOWN && !path.startsWith('/' + UNKNOWN));
+  return (rooted || parts.length === 0 ? '/' : '') + parts.join('/');
 }
 
 /** Expand `~` and `~/…` with the home folder. Other `~` forms return null. */
@@ -42,6 +57,7 @@ function expandHome(path: string, home: string): string | null {
  */
 export function normalizeCallPath(path: string, cwd: string, home: string): PathResult {
   if (path === '') return { ok: false, why: 'has an empty path' };
+  if (path.includes(UNKNOWN)) return { ok: false, why: 'has a path with a NUL character' };
   const expanded = expandHome(path, home);
   if (expanded === null) return { ok: false, why: "has a path starting with '~' and a user name" };
   const absolute = expanded.startsWith('/') ? expanded : cwd + '/' + expanded;

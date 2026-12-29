@@ -7,6 +7,12 @@
 // takes at worst (text length × pattern length) steps.
 
 /**
+ * Stands for a piece of text we cannot know before the command runs. Only a `*`
+ * in a rule covers it. NUL, because no command word or path can contain it.
+ */
+export const UNKNOWN = '\0';
+
+/**
  * Does `pattern` match all of `text`?
  * Characters of `text` before index `foldUntil` compare ignoring case. The
  * engine uses this for the program name, because macOS finds programs
@@ -40,6 +46,7 @@ export function matches(pattern: string, text: string, foldUntil = 0): boolean {
 }
 
 function same(a: string, b: string, ignoreCase: boolean): boolean {
+  if (b === UNKNOWN) return false;
   return a === b || (ignoreCase && a.toLowerCase() === b.toLowerCase());
 }
 
