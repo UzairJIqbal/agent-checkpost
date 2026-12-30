@@ -89,7 +89,7 @@ Defaults I picked. Tell me if one is wrong:
 - **Every statement produces something to judge.** `X=1`, `export X=1` and `unset X` are sent as commands too. A statement with only assignments is matched as text, so with no rule it gives no decision; the engine denies a command only when both its assignments and its words are empty. So `PATH=/tmp/evil; git status` is not hidden behind an allow on `git *`.
 - **An assignment in front stays in the "as written" form.** `PATH=/tmp/evil git status` is sent as written and as `git status`; the first has no matching rule, so the answer is no decision. *Trade-off:* `CI=1 npm test` also prompts until a rule names it.
 - **All forms of one command are judged, and the strictest answer wins.** A deny on `rm *` catches `sudo /bin/rm x`. An allow on `rm x` does not cover it, because the `sudo` form has no rule.
-- **Wrappers have a small table** of their flags that take a value (`sudo -u bob rm x`). A wrapper flag that is not in the table makes the inner command unknown, so it asks.
+- **Wrappers have a small table** of their flags that take a value (`sudo -u bob rm x`). A wrapper flag that is not in the table makes the inner command unknown, so it asks. The full list, with the programs added before the merge, is in "Follow-up" under Result.
 - **`xargs rm` and `find -exec rm {}` become `rm` + unknown,** because their files come from somewhere else. So they ask, unless a rule such as `rm *` denies.
 - **Text piped or passed into a shell asks** when we cannot read it: `curl … | sh`, `sh < file`, `source <(…)`. If the text is in the line (`sh <<'EOF' … EOF`), it is parsed like `bash -c`.
 - **A function's body is always checked,** even if the function is never called. Stricter and simpler than tracking calls.
@@ -280,7 +280,9 @@ These answers are worked out by hand from the design. Step 7 turns each row into
 - **Files that contain commands:** `./deploy.sh`, `make`, `npm test`, git hooks. We see the name, not the content.
 - **Tools that read whole folders:** `grep -r KEY .`, `cp -r . /tmp/x`, `tar`, `git add -A`. No word says `.env`.
 - **The person's own shell setup:** aliases, functions and options from `~/.zshrc`, and `CDPATH`, can change what a word means.
-- **Wrappers not in our table:** judged as written, with their words checked as files.
+- **`ssh host "cmd"`:** the command runs on another machine, where our folders and file rules mean nothing. The text is not read. A rule on `ssh *` decides.
+- **Code written to a file and then run:** `echo "rm x" > a.sh; sh a.sh`. We see a write and a script name, and do not connect them.
+- **Wrappers not in our table:** judged as written, with their words checked as files. Known ones: `pnpm rimraf x` (pnpm runs an unknown subcommand as a program), `npm explore`, `git bisect run`, `git submodule foreach`, and git aliases set with `-c`.
 
 Ask rules on `python -c*`, `node -e*` and `make*` are the honest answer today. Ready-made rules are a later plan.
 
@@ -370,7 +372,7 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 ## Result
 
 - `@agent-checkpost/engine/bash` exports `createBashParser({ runtime, grammar })`; its `parse(line, { cwd, home, shell })` returns the call that `decide` judges. Nothing calls it yet: the hook and replay plans will.
-- **Files:** in `packages/engine/src/bash/`, `tree.ts` (parsing, the syntax allowlist), `words.ts` (quotes, unknown pieces), `walk.ts` (the walk through a line), `wrappers.ts`, `files.ts` (which words are files), `folders.ts` (`cd`) and `index.ts`. `walk.ts` is over 1,000 lines, because most corrections live there; splitting it is a possible later clean-up.
+- **Files:** in `packages/engine/src/bash/`, `tree.ts` (parsing, the syntax allowlist), `words.ts` (quotes, unknown pieces), `walk.ts` (the walk through a line), `wrappers.ts`, `wrapper-table.ts` (the wrappers and their flags), `files.ts` (which words are files), `folders.ts` (`cd`) and `index.ts`. `walk.ts` is over 1,000 lines, because most corrections live there; splitting it is a possible later clean-up.
 - **Tests:** 706 pass in the whole repo. The twelve examples are tests, word for word. An ask or deny on Edit also stops `echo > X`.
 - **Differential test:** the normal test run uses a small set. The full set (about 2.5 minutes, `DIFFERENTIAL=all`) passed on the final code with two new random seeds, 18 and 19, in real zsh and bash. Seeds 15, 16 and 17 passed just before the nesting count was added.
 - **Mutation check:** two redirect corrections were removed, one at a time. Not giving words back to `rm >x -rf ~` failed 5 tests; reading only `!` in `>! .env` failed 3. Both were also caught by the real shells, not only by our own examples.
@@ -379,6 +381,27 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 - **Longest line:** 100,000 characters stays the limit. About 65 kinds of line at 99,000 characters all finish, parse and decide together, in about 2 seconds or less. The slowest is `cd a; cd a; …` at 2.1 seconds. A file or commit message of that size written through a heredoc takes under 10 ms.
 - **Deepest nesting:** a line may use 400 levels of its syntax tree, text inside text added up. That is about 130 levels of `$( )`, or 397 commands joined with `&&`. Commands inside text (`eval`, `bash -c`) stop at 8 levels and wrappers at 15. The answer is the same in a new process, a warm one, and one with half the stack.
 - **Everyday lines:** 56 typical agent lines (commits, heredocs, `gh pr create`, loops, functions, `python3 -c`, `curl | jq`, dev servers) were parsed, not run, with one rule that allows Bash. None is denied. In zsh 16 ask and in bash 18: the two extra are commit and PR texts with an apostrophe (choice 4).
+
+### Follow-up: programs that start another program
+
+Added before the merge, at the owner's request. The flags are data in `wrapper-table.ts`; `wrappers.ts` reads them.
+
+| Program | What is judged |
+|---|---|
+| `arch`, `stdbuf`, `setsid`, `xcrun`, `busybox`, `watch -x` | the words after its flags |
+| `script file cmd`, `script -c "cmd"` | the command, and the file it writes |
+| `npx`, `npm exec`, `pnpm exec`, `pnpm dlx` (also `npm x`, `pnpx`) | the program, without its scope and version: `rimraf@6` is `rimraf`; the text of `-c` |
+| `su -c "cmd"` | the text, as `sh -c`; the home folder is unknown |
+| `watch`, `git rebase --exec` | the text, read as a line |
+| `parallel` | the text, with an unknown piece, because its input fills in words. So it asks or denies |
+| `fish -c` | plain commands joined by `;`, `&&`, `\|\|` or `\|`; other fish syntax asks |
+
+- **Asks when we are not sure:** a flag that is not in the table, a URL or folder as a package, flags that npm may take for itself (`npm exec tsc --noEmit`).
+- **The folder is unknown** for `git rebase --exec`, `pnpm --filter`, `pnpm -r`, `npm -w` and `su -`. So a command there that names a file asks.
+- **Unchanged:** `git rm x`, `npm rm x`, `docker rm x` and `pnpm rm x` are not the `rm` program.
+- **Tests:** 882 pass in the whole repo. With the old code, 115 of the 303 tests in `wrappers.test.ts` failed. The new programs are only parsed, never run.
+- **Full shell comparison:** passed with seeds 18 and 20. It does not cover the new programs: it checks that the rest of the parser did not change.
+- **Longest line:** at about 100,000 characters the slowest new kind, `parallel :::`, takes 1.1 seconds (one run, warm process), under the 2.1 seconds above.
 
 ## What we learned
 
@@ -389,4 +412,4 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 - **A test that runs real shells needs its own guard.** Random lines are not harmless just because their parts are: a deleted letter turned `exec` into `ex`, an editor. No harm was done. The test's `PATH` now holds only harmless programs, each shell runs in a nested temporary folder, and the whole process group is stopped at the timeout, because `coproc` had left 504 shells running. Before the nested folder, 31 files of 0 to 3 bytes were written beside the test folders in the system's temporary folder. All of it was cleaned up. The guard must also fail loudly: at first it skipped harmless lines without saying so.
 - **A limit must be a count we chose.** The nesting limit was first a stack overflow that we caught. It failed closed, but the hook and replay could have answered the same line differently. A review found it after every test had passed.
 - **Two V8 settings matter more than our own code.** Without them a Bash call takes 278 ms longer in Low Power Mode.
-- **What people will notice when writing rules:** an allow on `./deploy.sh` or `node_modules/.bin/tsc` alone gives no decision, because the form without the folder (`deploy.sh`, `tsc`) needs an allow too. Programs that start others but are not in the wrapper table (`su`, `ssh`, `script`, `arch`, `stdbuf`) are judged as written.
+- **What people will notice when writing rules:** an allow on `./deploy.sh` or `node_modules/.bin/tsc` alone gives no decision, because the form without the folder (`deploy.sh`, `tsc`) needs an allow too. The same holds for wrappers: an allow on `npx *` alone does not allow `npx tsc`, because `tsc` needs an allow too.

@@ -52,6 +52,8 @@ describe('everyday lines are not denied', () => {
     'curl -s https://x.dev | jq .name', 'docker compose up -d', 'FOO=1 BAR=2 node a.js', 'ps aux | awk \'{print $2}\'', 'sed -n "1,5p" a.ts', 'git log --oneline -5; git status --short', 'kill $(lsof -ti :3000)', 'npm run dev &', 'sleep 1 && curl localhost:3000',
     'test -d x || mkdir -p x', 'export A=1; node a.js', 'while read -r l; do echo "$l"; done < a.txt', 'gh pr list --json number,title -q ".[] | .title"', '[[ "$A" == "b" ]] && echo yes', 'tar xzf a.tgz -C out', 'node -e "console.log(1)"', 'source .venv/bin/activate && pytest -q',
     MESSAGE, `gh pr create --title "x" --body "$(cat <<'EOF'\n## Summary\n- don't\nEOF\n)"`, 'cat a.txt | while read l; do echo $l; done', 'echo $((1 + 2))', 'diff <(ls a) <(ls b)', 'X=$(git rev-parse HEAD) && echo $X', 'time npm test', 'ls *.{ts,js}', 'echo "a\nb"',
+    'npx tsc --noEmit', 'npx -y create-vite@latest app', 'npm exec vitest', 'pnpm exec vitest run', 'pnpm --filter web exec vitest run', 'pnpm dlx create-vite app', 'git rebase -i main', "git rebase -x 'pnpm test' main",
+    'xcrun simctl list', 'arch -arm64 brew install jq', 'script -q out.txt ls', 'ls *.ts | parallel wc -l {}',
   ])('%s', (line) => {
     expect(parse(line).problem).toBeUndefined();
     expect(answer(line, ['allow Bash'])).not.toBe('deny');

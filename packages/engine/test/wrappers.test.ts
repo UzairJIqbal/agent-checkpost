@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { answer, commands, forms, parse } from './helpers.js';
+import { answer, commands, files, forms, parse } from './helpers.js';
 
 /** One rule for the dangerous command, and everything else allowed. */
 const RULES = ['deny! Bash rm *', 'allow Bash'];
@@ -120,5 +120,78 @@ describe('the commit message case', () => {
   it('a command after the text is still found', () => {
     expect(answer(`${commit('text')} && rm x`, RULES)).toBe('deny');
     expect(answer(commit('a $(rm x)', 'EOF'), RULES)).toBe('deny');
+  });
+});
+
+describe('programs that start another program', () => {
+  it.each([
+    // The words after it are the command.
+    'arch rm x', 'arch -x86_64 rm x', 'arch -arch arm64 -e A=1 rm x', 'stdbuf -oL rm x', 'stdbuf -o L --error=0 rm x', 'setsid rm x', 'setsid -fw rm x',
+    'xcrun rm x', 'xcrun --sdk macosx rm x', 'xcrun -sdk macosx -r rm x', 'busybox rm x', "busybox sh -c 'rm x'", "busybox ash -c 'rm x'",
+    'script log.txt rm x', 'script -q /dev/null rm x', 'script -t 0 log.txt rm x', 'script -q log.txt -- rm x', 'watch -x rm x', 'sudo arch -arm64 nice rm x',
+    'npx rm x', 'npx -y rm x', 'npx rm@latest x', 'npx @scope/rm@1.2 x', 'npx --package tool rm x', 'npx -p tool -- rm x', 'npx --package=tool rm x',
+    'npm exec rm x', 'npm exec -- rm x', 'npm x -y rm x', 'npm exe rm x', 'npm -s exec rm x', 'npm exec rm -- x', 'npm exec rm --silent x',
+    'pnpm exec rm x', 'pnpm -r exec rm x', 'pnpm --filter web exec rm x', 'pnpm -C web exec rm x', 'pnpm dlx rm@6 x', 'pnpm --package=tool dlx rm x', 'pnpx rm x',
+    // Its text is the command.
+    "script -c 'rm x'", "script -qc 'rm x' log.txt", "script log.txt -c 'rm x'", "su -c 'rm x'", "su bob -c 'rm x'", "su - bob -c 'rm x'", "su -l -c 'ls; rm x' bob",
+    "su --command='rm x' bob", "su bob --command 'rm x'", "su -s /bin/zsh -c 'rm x' bob", "su -c 'rm x' -s /bin/other bob", "su bob <<'EOF'\nrm x\nEOF",
+    'watch rm x', "watch -n 1 'ls; rm x'", 'watch -dn1 rm x', 'watch --interval=2 --differences=permanent rm x',
+    'parallel rm', 'parallel rm {} ::: a b', "parallel 'ls {}; rm {.}' ::: a", 'parallel -j 4 -q rm ::: a', "parallel ::: 'rm x' ls", 'ls | parallel -j4 rm {}',
+    "parallel <<'EOF'\nrm x\nEOF", "fish -c 'rm x'", "fish -c 'ls; rm x'", "fish --command='ls && rm x'", "fish -C 'rm x' -c ls", "fish <<'EOF'\nls\nrm x\nEOF",
+    "npx -c 'rm x'", "npx --package tool --call 'ls && rm x'", "npm exec -c 'rm x'", "npm exec --call='rm x'", "pnpm exec -c 'ls; rm x'", "pnpm -c dlx 'rm x'", "pnpm dlx -c 'rm@6 x'",
+    "git rebase -x 'rm x' main", "git rebase --exec 'rm x' main", "git rebase --exec='rm x'", "git rebase -ix 'rm x' main", "git rebase '-xrm x'", "git rebase --exe 'rm x'",
+    "git -C repo -c a.b=c rebase -x ls -x 'rm x'", "git --new-flag rebase -x 'rm x'",
+  ])('%s', (line) => {
+    expect(answer(line, RULES)).toBe('deny');
+  });
+
+  it.each([
+    'arch', 'arch -x86_64 echo rm x', 'stdbuf -oL echo rm x', 'setsid echo rm x', 'xcrun --find rm', 'xcrun --sdk macosx --show-sdk-path', 'xcrun simctl list',
+    'busybox echo rm x', 'busybox --list', 'script rm ls', 'script -p rm', "script -c 'echo rm x'", "su -c 'echo rm x'", "su rm -c ls", 'watch echo rm x', "watch -n 1 'ls rm'",
+    'parallel echo rm ::: x', "parallel ::: 'echo rm x'", "fish -c 'echo rm x'", 'fish rm', "npx -c 'echo rm x'", 'npx tool rm x', 'npx --package rm tool x',
+    'npm exec tool rm x', 'npm exec --package rm -- tool x', 'pnpm exec tool rm x', 'pnpm dlx tool rm x', 'pnpm --filter rm exec ls',
+    'git rebase rm', 'git rebase main -- -x rm', "git rebase -x 'echo rm x'", "git commit -m 'rebase -x rm'", 'git rebase -s x rm', 'echo watch rm x', "echo 'npx rm x'",
+  ])('look-alike: %s', (line) => {
+    expect(answer(line, RULES)).not.toBe('deny');
+  });
+
+  it.each(['git rm x', 'npm rm x', 'docker rm x', 'pnpm rm x', 'npm run exec', 'npm --prefix web run build', 'npm --new-flag run build', 'git rebase main', 'pnpm install'])(
+    'not a wrapper, so it stays one command: %s',
+    (line) => {
+      expect(forms(line)).toEqual([[line.replaceAll(' ', '|')]]);
+      expect(answer(line, RULES)).toBe('allow');
+    },
+  );
+
+  it.each([
+    'arch -new rm x', 'stdbuf --new rm x', 'setsid --new rm x', 'xcrun --new rm x', 'xcrun -f -r rm x', 'busybox --install rm', 'script -B log rm x', 'su --new bob',
+    'watch --new rm x', 'parallel --rpl a rm x', 'parallel ls ::: a', 'npx --new tool x', 'npx --yes $X', 'npx github:a/b', 'npx ./tool', 'npx tool@npm:other', 'npm exec --new tool',
+    'npm --new exec tool', 'npm exec --yes true tool', 'npm exec tsc --noEmit', 'pnpm --new exec tool', 'pnpm dlx https://x.dev/a.tgz', 'watch $X', 'su -c "$X"', "su -s /usr/bin/fish -c 'ls'",
+    "su -c ls -c pwd", "fish -c 'and rm x'", "fish -c '(rm x)'", 'fish --new -c ls', 'fish -c "$X"', "fish -c 'alias a rm; a x'", 'ls | fish', 'ls | su bob', 'ls | npx', 'git rebase -x "$X"',
+  ])('what we cannot read for sure asks: %s', (line) => {
+    expect(answer(line, ['deny! Bash other *', 'allow Bash'])).toBe('ask');
+  });
+
+  it('the inner command needs its own allow, as with sudo', () => {
+    expect(forms('npx -y tsc@6 -p .')).toEqual([['npx|-y|tsc@6|-p|.', 'tsc|-p|.']]);
+    expect(answer('npx tsc', ['allow Bash npx *'])).toBe('none');
+    expect(answer('npx tsc', ['allow Bash npx *', 'allow Bash tsc'])).toBe('allow');
+    expect(answer('watch ls', ['allow Bash watch *'])).toBe('none');
+  });
+
+  it('files are still found, in the right folder', () => {
+    const env = ['deny! Edit */.env', 'allow Bash'];
+    expect(answer('script .env ls', env)).toBe('deny');
+    expect(answer('script -q /dev/null ls .env', ['deny! Read */.env', 'allow Bash'])).toBe('deny');
+    expect(answer("watch 'echo a > .env'", env)).toBe('deny');
+    expect(answer('pnpm -C web exec cat a', ['deny! Read */web/a', 'allow Bash'])).toBe('deny');
+    expect(answer('sudo -D web script .env ls', ['deny! Edit */web/.env', 'allow Bash'])).toBe('deny');
+    expect(files('npx cat a')).toEqual(['Read /Users/dev/app/a']);
+    expect(files("su bob -c 'cat a'")).toContain('Read /Users/dev/app/a');
+    // In these the folder or the home is not known.
+    for (const line of ['pnpm --filter web exec cat a', 'npm exec -w web cat a', 'npx --workspaces cat a', "su - bob -c 'cat a'", "su bob -c 'cat ~/a'"]) {
+      expect(files(line).join()).toMatch(/(^|,)Read ¿/);
+    }
+    expect(files("git rebase -x 'cat a'")).toContain('Read ¿/a');
   });
 });

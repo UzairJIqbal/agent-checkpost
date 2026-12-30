@@ -575,7 +575,7 @@ export class Walker {
     for (const inner of inners) for (const words of inner.forms) forms.push({ assign: [], words });
     this.record(forms);
 
-    for (const { words, folder, assigns, local, repeated } of inners) {
+    for (const { words, folder, assigns, local, repeated, texts, writes } of inners) {
       const set = [...assign, ...assigns];
       if (set.some((text) => /^(CDPATH|cdpath|PWD)\b/.test(text))) this.doubt = true;
       const home = set.some((text) => /^HOME\b/.test(text)) ? UNKNOWN : this.state.home;
@@ -585,6 +585,10 @@ export class Walker {
       const named = words.length === 1 && words[0] === UNKNOWN ? (spellings[0] ?? []) : words;
       for (const { access, path, from } of filesOf(named)) for (const place of here) this.addFile(access, resolve(place, path), from);
 
+      for (const written of writes) {
+        for (const from of this.state.here) this.addFile('Write', resolve(written.folder === null ? from : resolve(from, written.folder), written.path), 'argument');
+      }
+
       for (const inside of findCommands(words)) {
         this.isolated(() => {
           this.deeper(() => {
@@ -593,7 +597,7 @@ export class Walker {
         }, { home, here: inside.elsewhere ? [UNKNOWN] : here });
       }
 
-      for (const { text, runs } of scripts(words, stdin)) {
+      for (const { text, runs } of [...texts, ...scripts(words, stdin)]) {
         const read = (): void => {
           this.script(text);
         };
