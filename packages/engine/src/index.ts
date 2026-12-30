@@ -3,7 +3,7 @@
 
 export { loadRules } from './load.js';
 export { decide, type Decision, type Part } from './decide.js';
-export type { Answer, LoadedRules, Outcome, Problem, Rule, ToolCall, Where } from './schema.js';
+export type { Answer, BashCall, LoadedRules, Outcome, Problem, Rule, ToolCall, Where } from './schema.js';
 
 export function version(): string {
   return '0.0.0';

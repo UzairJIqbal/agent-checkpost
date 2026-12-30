@@ -8,5 +8,8 @@ minimumReleaseAge: 1440
 trustPolicy: no-downgrade
 # Install scripts stay blocked unless a package is listed here after review.
 strictDepBuilds: true
+allowBuilds:
+  # We use only its .wasm file, so its install script never runs. See prompts/03-bash-parser.md.
+  tree-sitter-bash: false
 # pnpm 12.9 does not link agent skills from dependencies. pnpm 12.11+ does,
 # into .claude/skills: add `skills: { dirs: [] }` here when upgrading.

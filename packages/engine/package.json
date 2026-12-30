@@ -8,14 +8,24 @@
       "source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    }
+    },
+    "./bash": {
+      "source": "./src/bash/index.ts",
+      "types": "./dist/bash/index.d.ts",
+      "default": "./dist/bash/index.js"
+    },
+    "./tree-sitter-bash.wasm": "./dist/tree-sitter-bash.wasm"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
-    "typecheck": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.build.json && node scripts/copy-grammar.mjs",
+    "typecheck": "tsc -p tsconfig.json && tsc -p test/tsconfig.json && tsc -p scripts/tsconfig.json"
   },
   "dependencies": {
     "valibot": "1.6.0",
+    "web-tree-sitter": "0.27.3",
     "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "tree-sitter-bash": "0.25.1"
   }
 }

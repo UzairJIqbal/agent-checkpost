@@ -6,18 +6,22 @@
 // Reasons never quote the command or the path, which could hold a secret
 // (invariant 5): they name the part, the rule id and the rule's own reason.
 import * as v from 'valibot';
-import { fixedChars, matches } from './match.js';
-import { normalizeCallPath, normalizeFolder, normalizeRulePath } from './paths.js';
+import { fixedChars, matches, UNKNOWN } from './match.js';
+import { compareForm, normalizeAbsolute, normalizeCallPath, normalizeFolder, normalizeRulePath } from './paths.js';
 import {
   BASH,
   callSchema,
   whereSchema,
   type Answer,
+  type BashCall,
+  type FileUse,
+  type Form,
   type LoadedRules,
   type Outcome,
   type Rule,
   type ToolCall,
   type Where,
+  type Word,
 } from './schema.js';
 
 export type Part = { decision: Outcome; rule: string | null };
@@ -72,66 +76,124 @@ function decideUnsafe(rawCall: unknown, rules: LoadedRules, rawWhere: unknown): 
   const cwd = normalizeFolder(whereCheck.output.cwd);
   const home = normalizeFolder(whereCheck.output.home);
 
-  if (call.kind === 'bash') {
-    if (call.commands.length === 0) return blocked('The Bash call has no commands, so it is blocked.');
-    const count = call.commands.length;
-    const decided = call.commands.map((words, index) => {
-      const label = count === 1 ? 'the command' : `command ${String(index + 1)} of ${String(count)}`;
-      return decideCommand(words, rules.rules, home, label);
-    });
-    return combine(decided, count);
-  }
+  if (call.kind === 'bash') return decideBash(call, rules.rules, home);
 
   if (call.kind === 'file') {
     const label = `this ${call.tool} call`;
     const path = normalizeCallPath(call.path, cwd, home);
-    if (!path.ok) return combine([{ decision: 'deny', rule: null, reason: `${capital(label)} ${path.why}, so it is blocked.` }], 1);
+    if (!path.ok) return combine([{ decision: 'deny', rule: null, reason: `${capital(label)} ${path.why}, so it is blocked.` }]);
     const found = pick(rules.rules.flatMap((rule) => fileCandidate(rule, call.tool, path.path, home)));
-    return combine([explain(found, label)], 1);
+    return combine([explain(found, label)]);
   }
 
   const label = `this ${call.tool} call`;
   const found = pick(rules.rules.filter((rule) => rule.target.kind === 'tool' && rule.tools.includes(call.tool)).map((rule) => ({ rule, fixed: 0 })));
-  return combine([explain(found, label)], 1);
+  return combine([explain(found, label)]);
 }
 
-// ---- One Bash command ----------------------------------------------------
+// ---- A Bash line ----------------------------------------------------------
 
-/** A word that is exactly `~`, or starts with `~/`, becomes the home folder. */
-function expandWord(word: string, home: string): string {
-  if (word === '~') return home;
-  if (word.startsWith('~/')) return home + word.slice(1);
-  return word;
+const PROBLEMS: Record<NonNullable<BashCall['problem']>, string> = {
+  syntax: 'This Bash line cannot be parsed, so it is blocked. Check its quotes and brackets, or split it into simpler lines.',
+  unsupported: 'This Bash line uses shell syntax we cannot check, so it is blocked. Write it in a simpler way, or split it into several lines.',
+  'too-long': 'This Bash line is too long to check, so it is blocked. Split it into shorter ones.',
+  'too-deep': 'This Bash line has too many commands inside commands to check, so it is blocked. Run the inner command directly.',
+};
+
+function decideBash(call: BashCall, rules: Rule[], home: string): Decision {
+  if (call.problem !== undefined) return blocked(PROBLEMS[call.problem]);
+  if (call.commands.length === 0 && call.files.length === 0) return blocked('The Bash call has no commands, so it is blocked.');
+
+  const count = call.commands.length;
+  const commands = call.commands.map(({ forms }, index) => {
+    const label = count === 1 ? 'the command' : `command ${String(index + 1)} of ${String(count)}`;
+    // Every form is judged, so a deny on `rm *` also catches `sudo /bin/rm x`.
+    return strictest(forms.map((form) => decideForm(form, rules, home, label)));
+  });
+  return combine(commands, call.files.flatMap((file) => decideFileUse(file, rules, home)));
 }
 
-function decideCommand(words: string[], rules: Rule[], home: string, label: string): Decided {
-  const program = words[0];
-  if (program === undefined || program === '') {
+/** A word as one text, with the UNKNOWN character for each piece we cannot know. */
+function wordText(word: Word): string {
+  return word.map((piece) => piece ?? UNKNOWN).join('').normalize('NFC');
+}
+
+function decideForm({ assign, words }: Form, rules: Rule[], home: string, label: string): Decided {
+  const program = words[0] === undefined ? '' : wordText(words[0]);
+  if (program === '' && (words.length > 0 || assign.length === 0)) {
     return { decision: 'deny', rule: null, reason: `${capital(label)} has no program name, so it is blocked.` };
   }
   if (/\s/.test(program)) {
     // `"git /x"` runs a file in a folder named `git ` but would join to `git /x`.
     return { decision: 'deny', rule: null, reason: `${capital(label)} has a program name with a space in it, so it is blocked.` };
   }
-  const expanded = words.map((word) => expandWord(word, home).normalize('NFC'));
-  const text = expanded.join(' ');
-  const programLength = expanded[0]?.length ?? 0;
+  const text = [...assign, ...words].map(wordText).join(' ');
+  // The program name compares ignoring case: macOS runs `RM` as `rm`. With an
+  // assignment in front the program is not first, and the caller also sends the
+  // form without the assignment.
+  const programLength = assign.length === 0 ? program.length : 0;
 
-  const found = pick(
-    rules.flatMap((rule): Candidate[] => {
-      if (!rule.tools.includes(BASH)) return [];
-      if (rule.target.kind === 'tool') return [{ rule, fixed: 0 }];
-      if (rule.target.kind !== 'command') return [];
-      const pattern = rule.target.text
-        .split(' ')
-        .map((word) => expandWord(word, home))
-        .join(' ')
-        .normalize('NFC');
-      // The program name compares ignoring case: macOS runs `RM` as `rm`.
-      return matches(pattern, text, programLength) ? [{ rule, fixed: fixedChars(pattern) }] : [];
-    }),
-  );
-  return explain(found, label);
+  const matching = rules.flatMap((rule): Candidate[] => {
+    if (!rule.tools.includes(BASH)) return [];
+    if (rule.target.kind === 'tool') return [{ rule, fixed: 0 }];
+    if (rule.target.kind !== 'command') return [];
+    const pattern = rule.target.text
+      .split(' ')
+      .map((word) => expandWord(word, home))
+      .join(' ')
+      .normalize('NFC');
+    return matches(pattern, text, programLength) ? [{ rule, fixed: fixedChars(pattern) }] : [];
+  });
+  return text.includes(UNKNOWN) ? decideUnknown(matching, label) : explain(pick(matching), label);
+}
+
+/** In a rule, a word that is exactly `~`, or starts with `~/`, means the home folder. */
+function expandWord(word: string, home: string): string {
+  if (word === '~') return home;
+  if (word.startsWith('~/')) return home + word.slice(1);
+  return word;
+}
+
+/**
+ * A part with an unknown value. We cannot say what an allow rule would allow, so
+ * allow rules leave, even locked ones, and the usual order picks from the rest.
+ */
+function decideUnknown(matching: Candidate[], label: string): Decided {
+  const found = pick(matching.filter(({ rule }) => rule.decision !== 'allow'));
+  if (found !== null) return explain(found, label);
+  return {
+    decision: 'ask',
+    rule: null,
+    reason: `${capital(label)} has a value we cannot know before it runs, so it needs your approval.`,
+  };
+}
+
+/**
+ * A file inside a Bash line. A redirect is certainly a file, so its answer counts
+ * in full. An argument can only make the answer stricter: `test` in `npm test`
+ * could be a file, and "no rule" must not turn every command into a question.
+ */
+function decideFileUse(file: FileUse, rules: Rule[], home: string): Decided[] {
+  const label = `a file this line ${file.access === 'Read' ? 'reads' : 'writes'}`;
+  const path = compareForm(normalizeAbsolute(wordText(file.path)));
+  const judge = (tool: string): Decided => {
+    const matching = rules
+      // A guess may not be a file at all, so a rule for a whole tool says nothing about it.
+      .filter((rule) => file.from !== 'guess' || rule.target.kind === 'path')
+      .flatMap((rule) => fileCandidate(rule, tool, path, home));
+    return path.includes(UNKNOWN) ? decideUnknown(matching, label) : explain(pick(matching), label);
+  };
+  const tightens = ({ decision }: Decided): boolean => decision === 'ask' || decision === 'deny';
+
+  const own = judge(file.access);
+  const counted = file.from === 'redirect' || tightens(own) ? [own] : [];
+  if (file.access === 'Write') {
+    // `echo > x` changes a file just as Edit does, so an Edit rule can block it
+    // too. An allow on Edit is not an allow on Write.
+    const edit = judge('Edit');
+    if (tightens(edit)) counted.push(edit);
+  }
+  return counted.length === 0 ? [] : [strictest(counted)];
 }
 
 // ---- One file ------------------------------------------------------------
@@ -189,16 +251,22 @@ function explain(rule: Rule | null, label: string): Decided {
 /** Strictest for the whole call: deny > ask > none > allow. */
 const CALL_ORDER: Record<Outcome, number> = { allow: 0, none: 1, ask: 2, deny: 3 };
 
-function combine(decided: Decided[], count: number): Decision {
-  const parts = decided.map(({ decision, rule }) => ({ decision, rule }));
+/** The strictest of several answers about one part. The first wins a tie. */
+function strictest(decided: Decided[]): Decided {
   let worst: Decided | null = null;
   for (const part of decided) if (worst === null || CALL_ORDER[part.decision] > CALL_ORDER[worst.decision]) worst = part;
-  if (worst === null) return { decision: 'deny', rule: null, reason: FAILED, parts };
+  return worst ?? { decision: 'deny', rule: null, reason: FAILED };
+}
 
-  if (worst.decision === 'allow' && count > 1) {
-    const ids = [...new Set(decided.map((part) => part.rule))].map((id) => `'${String(id)}'`);
+function combine(decided: Decided[], files: Decided[] = []): Decision {
+  const all = [...decided, ...files];
+  const parts = all.map(({ decision, rule }) => ({ decision, rule }));
+  const worst = strictest(all);
+  if (worst.decision === 'allow' && all.length > 1) {
+    const ids = [...new Set(all.map((part) => part.rule))].map((id) => `'${String(id)}'`);
     const by = `${ids.length === 1 ? 'rule' : 'rules'} ${ids.join(', ')}`;
-    return { decision: 'allow', rule: worst.rule, reason: `All ${String(count)} commands are allowed, by ${by}.`, parts };
+    const what = files.length === 0 ? `${String(all.length)} commands` : 'commands and files in this line';
+    return { decision: 'allow', rule: worst.rule, reason: `All ${what} are allowed, by ${by}.`, parts };
   }
   return { decision: worst.decision, rule: worst.rule, reason: worst.reason, parts };
 }

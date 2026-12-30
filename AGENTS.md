@@ -26,6 +26,7 @@ pnpm install
 pnpm lint
 pnpm typecheck
 pnpm test          # Vitest, all packages
+DIFFERENTIAL=all SEED=18 pnpm vitest run packages/engine/test/differential.test.ts   # full shell comparison, about 2.5 minutes
 pnpm build
 pnpm --filter @agent-checkpost/dashboard dev   # 127.0.0.1:5173 only
 ```
@@ -60,6 +61,7 @@ Each kind of data has one source of truth. Ask before moving a responsibility.
 Safety rests on these. Never break one without asking; every plan says which it touches.
 
 1. **No LLM in the decision path.** The same call with the same rules always gives the same answer, so it can be tested and explained.
+   - **Limits are counts we choose,** never a clock or a stack overflow, so the hook and replay agree.
 2. **Fail closed.** Any error (bad YAML, crash, timeout, a command we cannot parse) denies with a clear reason. A broken guard must not open the gate.
 3. **One order of precedence:** a locked rule wins; then the more specific rule; on a tie, deny > ask > allow. Specific means it identifies the call more exactly, not that it is more dangerous. Specific is a ladder, not points: exact match > pattern with `*` > whole tool; between two patterns, more fixed (non-`*`) characters wins.
    - **Locked against locked: the strictest wins** (deny > ask > allow), with no ladder, so a locked deny never loses.
@@ -69,6 +71,11 @@ Safety rests on these. Never break one without asking; every plan says which it 
 5. **A real secret is never written down:** not in logs, reasons, errors, SQLite, test fixtures, or the command text handed back to Claude Code.
 6. **Redact before output leaves us.** A known secret value in tool output becomes `*****` before the model sees it, and before anything is logged.
 7. **Parse commands, never regex them.** Every command inside `&&`, `|`, `$( )` and `bash -c` is checked. The strictest answer wins for the whole call: deny > ask > no decision > allow, so one allowed command never hides an unknown one.
+   - **A value we cannot know before the command runs** (`$FOLDER`, `$(...)`, a glob like `.e*`) answers ask, unless a rule denies it. An allow rule cannot cover it, because we cannot say what it would allow. `$HOME`, `$PWD` and `~` are known.
+   - **A variable or git setting that holds code, and code in a quoted array index,** answers ask unless a rule denies it.
+   - **A line the parser cannot parse still denies** (invariant 2).
+   - **A file named as an argument can only make the answer stricter.** Only a redirect's file must be allowed too.
+   - **An ask or deny on Edit also applies to files written from Bash.**
    - **The parser and hook plans must cover the checklist** in "Ways around it" in `prompts/02-decision-engine.md` (wrappers, redirects, file arguments, symlinks).
 8. **Never damage the user's setup.** Back up `settings.json` before writing, change only our entry, and make `init` safe to run twice.
 9. **Scanning only reads.** It never runs, installs or imports what it scans.
@@ -81,7 +88,7 @@ Not settled. Do not pick one silently: ask the owner when a plan needs it, then 
 - Where the rules file lives, and whether a project's own file may loosen the user's rules. A cloned repo could ship a file that allows everything.
 - How to stop the agent from editing the rules file, the log or our hook entry.
 - Which SQLite library. `node:sqlite` needs no install but was still a release candidate in Node 26.13.
-- How the engine ships. The published cli depends on `@agent-checkpost/engine`, so before release we either bundle the engine into the cli or publish it too.
+- How the engine ships. The published cli depends on `@agent-checkpost/engine`, so before release we either bundle the engine into the cli or publish it too. Both WASM files must ship with it.
 
 ## Cost safety
 
@@ -115,6 +122,9 @@ If a design image is attached, match its layout, spacing, colors and copy, and l
 - **Startup is most of the engine's cost** (about 27 ms cold against 1 ms warm). Keep imports small in the hook.
 - **Tool names are case-sensitive.** A rule on `bash` would never match, so a case-only mistake is a load error.
 - **Tests read workspace packages from source** via the `source` export condition, set in `ssr.resolve.conditions` with Vite's defaults listed again. Builds use `dist/`.
+- **The hook must start Node with `--no-wasm-tier-up` and `--no-wasm-dynamic-tiering`.** Without both, each Bash call takes far longer. Replay should not use them.
+- **Real shells run only through `test/shell.ts`:** harmless lines, an empty temporary folder, a short timeout.
+- **The grammar can be wrong without an error.** Syntax not on the allowlist denies; run the full comparison after any parser change.
 
 ## How we build features
 

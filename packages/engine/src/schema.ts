@@ -3,6 +3,7 @@
 // Objects are strict: an unknown key is an error, so `lokced: true` fails
 // instead of quietly dropping a lock.
 import * as v from 'valibot';
+import { UNKNOWN } from './match.js';
 
 export const FILE_TOOLS = ['Read', 'Write', 'Edit', 'NotebookEdit', 'Glob', 'Grep'] as const;
 export const BASH = 'Bash';
@@ -91,8 +92,32 @@ export const keyMessages: Record<string, string> = {
 // cannot dodge the command or path rules by claiming to be another kind.
 const isFileTool = (tool: string): boolean => (FILE_TOOLS as readonly string[]).includes(tool);
 
+/**
+ * One word of a command, in pieces. `null` is an unknown piece: a value that
+ * exists only when the line runs, such as `$FOLDER`. `['/Users/dev/', null]` is
+ * a known start with an unknown end.
+ */
+const wordSchema = v.array(v.nullable(v.pipe(v.string(), v.excludes(UNKNOWN))));
+
+/** One way to write a command. `assign` is the `VAR=x` in front. */
+const formSchema = v.strictObject({ assign: v.array(wordSchema), words: v.array(wordSchema) });
+
 export const callSchema = v.variant('kind', [
-  v.strictObject({ kind: v.literal('bash'), commands: v.array(v.array(v.string())) }),
+  v.strictObject({
+    kind: v.literal('bash'),
+    /** `forms[0]` is the command as written; the others have wrappers such as `sudo` removed. */
+    commands: v.array(v.strictObject({ forms: v.pipe(v.array(formSchema), v.minLength(1)) })),
+    /** Paths are absolute, unless they start with an unknown piece. */
+    files: v.array(
+      v.strictObject({
+        access: v.picklist(['Read', 'Write']),
+        path: wordSchema,
+        from: v.picklist(['redirect', 'argument', 'guess']),
+      }),
+    ),
+    /** Set when the line could not be understood. The engine then denies. */
+    problem: v.optional(v.picklist(['syntax', 'unsupported', 'too-long', 'too-deep'])),
+  }),
   v.strictObject({ kind: v.literal('file'), tool: v.picklist(FILE_TOOLS), path: v.string() }),
   v.strictObject({
     kind: v.literal('other'),
@@ -104,6 +129,11 @@ export const callSchema = v.variant('kind', [
 ]);
 
 export type ToolCall = v.InferOutput<typeof callSchema>;
+export type BashCall = Extract<ToolCall, { kind: 'bash' }>;
+export type Command = BashCall['commands'][number];
+export type Form = v.InferOutput<typeof formSchema>;
+export type FileUse = BashCall['files'][number];
+export type Word = v.InferOutput<typeof wordSchema>;
 
 export const whereSchema = v.strictObject({
   cwd: v.pipe(v.string(), v.startsWith('/')),
