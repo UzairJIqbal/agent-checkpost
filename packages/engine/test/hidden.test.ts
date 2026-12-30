@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { answer } from './helpers.js';
+import { answer, parse } from './helpers.js';
 
 const ALLOW = ['allow Bash'];
 const DENY = ['deny! Bash rm *', 'allow Bash'];
@@ -46,6 +46,15 @@ describe('code hidden in an array index', () => {
   it('a line full of quoted code still gets an answer', () => {
     const line = `((i++)); echo ${Array.from({ length: 5000 }, (_, i) => `'$(a${String(i)})'`).join(' ')}`;
     expect(answer(line, ALLOW)).toBe('ask');
+  });
+
+  // One row of 99,000 characters took 22 seconds. Counted per row, so long text with line breaks is still read.
+  it('quoted code in one very long row is not read', () => {
+    const row = '$(a) '.repeat(500);
+    expect(parse(`ENV='${row}' ls`).problem).toBe('too-long');
+    expect(parse(`let 'x[${row}]'`).problem).toBe('too-long');
+    expect(answer(`((i++)); echo '${row}'`, ALLOW)).toBe('ask');
+    hides(`ENV='${'$(a) b\n'.repeat(500)}$(rm x)' ls`);
   });
 });
 

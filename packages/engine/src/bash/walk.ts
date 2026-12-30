@@ -59,6 +59,9 @@ const MAX_PATH_TEXT = 2_000_000;
 /** With more quoted code than this on a line that does arithmetic we stop reading it, and only ask. */
 const MAX_QUOTED = 32;
 
+/** The grammar reads a heredoc slower the longer its rows are: 35 seconds for one row of 99,000 characters. Quoted code with a longer row is not read. */
+const MAX_ROW = 2_000;
+
 /** Changing one of these changes what `~`, `$PWD` or `cd x` mean. */
 const PLACES = /^(HOME|PWD|CDPATH|cdpath)(?!\w)/;
 
@@ -693,6 +696,7 @@ export class Walker {
 
   /** Text in which only `$(…)` and backticks run, whatever quotes stand around them: the same as the body of a heredoc. */
   private expanded(text: string): void {
+    if (text.split('\n').some((row) => row.length > MAX_ROW)) throw new Unreadable('too-long');
     let mark = 'END';
     while (text.includes(mark)) mark += 'X';
     this.line(`: <<${mark}\n${text.replaceAll(UNKNOWN, HOLE)}\n${mark}`);
