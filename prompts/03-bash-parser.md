@@ -426,7 +426,7 @@ Three gaps, fixed before the merge. The array index, `PS4`, `BASH_ENV`, `ENV` an
 | `mapfile Q`, `wait -p Q` | has no `mapfile`; `wait -p` not tried | has neither |
 
 - **One answer for both shells:** a line asks if any shell runs it. So `readonly Q`, `mapfile Q` and `wait -p Q` ask too, although we did not see them run.
-- **Through a variable** (`x=Q; ((x))`, also through a pipe, a loop, a heredoc or a function): we do not follow the value. If a line does arithmetic and has quoted code anywhere, it asks. The cost: `((i++)); echo 'run $(x)'` asks too, and a deny on `x` denies it. After 32 such texts we stop reading them and only ask.
+- **Through a variable** (`x=Q; ((x))`, also through a pipe, a loop, a heredoc or a function): we do not follow the value. If a line does arithmetic and has quoted code anywhere, it asks. The cost: `((i++)); echo 'run $(x)'` asks too, and a deny on `x` denies it. After 32 such texts, or in a row over 2,000 characters, we stop reading and only ask, even if a deny would match inside.
 
 **2. Variables and git settings that run code.** Setting `PS4`, `PROMPT_COMMAND`, `BASH_ENV`, `ENV`, `PAGER`, `EDITOR`, `GIT_PAGER`, `GIT_EDITOR`, `GIT_SSH_COMMAND` or `LESSOPEN` asks, and so does `git -c` with `alias.*`, `core.pager`, `core.editor` or `core.sshCommand`. The value is read as a command, so a deny applies.
 
@@ -435,9 +435,9 @@ Three gaps, fixed before the merge. The array index, `PS4`, `BASH_ENV`, `ENV` an
 
 **3. After `--` every word is a file,** even `-f`, for programs in the table and unknown ones. Found on the way: in `chmod -w a` the mode was taken for a flag, so `a` was missed.
 
-- **Tests:** 1,106 pass in the whole repo. On the old code, 33 of the new tests in `files.test.ts` and 113 of the 160 in `hidden.test.ts` failed.
+- **Tests:** 1,107 pass in the whole repo. On the old code, 33 of the new tests in `files.test.ts` and 113 of the first 160 in `hidden.test.ts` failed.
 - **Full shell comparison:** passed with seeds 18 and 31. It now also runs those that were tried, and fails if a real shell runs a marker the parser missed.
-- **Longest line:** at about 99,000 characters the slowest new kind takes 2.1 seconds (about 35 kinds, one run, warm process). One kind, `ENV='$(x) $(x) …'`, first took 22 seconds: we read such text as a heredoc, and the grammar is slow on a heredoc with a very long row. Quoted code with a row over 2,000 characters is now not read: it denies, or only asks when it is prose on a line that does arithmetic.
+- **Longest line:** at about 99,000 characters the slowest new kind takes 2.1 seconds (about 45 kinds, one run, warm process). Two kinds were far slower at first. One, `ENV='$(x) $(x) …'`, first took 22 seconds: we read such text as a heredoc, and the grammar is slow on a heredoc with a very long row. Quoted code with a row over 2,000 characters is now not read: it denies, or only asks when it is prose on a line that does arithmetic. The other, a pager set inside a pager, doubled at each level: 17 seconds at five levels. Now all text read for one line, counting every text inside it, may be 400,000 characters; more denies.
 
 ## What we learned
 
