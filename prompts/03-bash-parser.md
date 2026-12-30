@@ -282,6 +282,7 @@ These answers are worked out by hand from the design. Step 7 turns each row into
 - **The person's own shell setup:** aliases, functions and options from `~/.zshrc`, and `CDPATH`, can change what a word means.
 - **`ssh host "cmd"`:** the command runs on another machine, where our folders and file rules mean nothing. The text is not read. A rule on `ssh *` decides.
 - **Code written to a file and then run:** `echo "rm x" > a.sh; sh a.sh`. We see a write and a script name, and do not connect them.
+- **`csh -c`, `tcsh -c` and `osascript -e`:** macOS ships all three, and their text is not read, so `csh -c 'rm x'` passes under a broad allow. Found in the last check before the merge; not fixed yet.
 - **Wrappers not in our table:** judged as written, with their words checked as files. Known ones: `pnpm rimraf x` (pnpm runs an unknown subcommand as a program), `npm explore`, `git bisect run`, `git submodule foreach`, and git aliases set with `-c`.
 
 Ask rules on `python -c*`, `node -e*` and `make*` are the honest answer today. Ready-made rules are a later plan.
