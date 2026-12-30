@@ -110,7 +110,10 @@ export class WordBuilder {
       let end = i + 1;
       while (end < text.length && !bareAt(end, '/') && (first || !bareAt(end, ':'))) end += 1;
       if (end === i + 1) changes.push({ start: i, end, by: home });
-      else if (first || bareAt(i - 1, '=')) changes.push({ start: i, end, by: UNKNOWN }); // `~bob`, `~+`, `~"/x"`
+      else if (first || bareAt(i - 1, '=')) {
+        changes.push({ start: i, end, by: UNKNOWN }); // `~bob`, `~+`, `~"/x"`
+        i = end - 1; // all of it is unknown now, so a `~` inside changes nothing
+      }
     }
 
     // Globs, and braces that make several words: `*.ts`, `[a-z]`, `{a,b}`, `{1..3}`.

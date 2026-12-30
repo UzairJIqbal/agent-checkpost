@@ -32,6 +32,13 @@ export const KNOWN_TYPES: ReadonlySet<string> = new Set([
 // eslint-disable-next-line no-control-regex -- finding control characters is the point
 const CONTROL = /[\0-\x08\x0b-\x1f\x7f]/;
 
+/**
+ * On a line full of errors the grammar's repair work grows with the square of the
+ * length: 55 seconds at the longest line. The library reports about every 100 steps,
+ * so we count the reports made during a repair. A count, unlike a clock, always gives the same answer.
+ */
+const MAX_REPAIR = 5;
+
 export type Reading = {
   /** The caller must `delete()` it. */
   tree: Tree;
@@ -52,9 +59,22 @@ export function readTree(parser: Parser, line: string, known = KNOWN_TYPES): Rea
   return parseClean(parser, joined, known);
 }
 
+function parseTree(parser: Parser, source: string): Tree | null {
+  let repairs = 0;
+  const tree = parser.parse(source, null, {
+    progressCallback: ({ hasError }) => {
+      if (hasError) repairs += 1;
+      return repairs > MAX_REPAIR; // true stops the parse
+    },
+  });
+  // Without a reset, the next parse would go on where this one stopped.
+  if (tree === null) parser.reset();
+  return tree;
+}
+
 function parseClean(parser: Parser, line: string, known: ReadonlySet<string>): Reading {
   let source = line;
-  let tree = parser.parse(source);
+  let tree = parseTree(parser, source);
   try {
     // At most a few heredocs per line can need the correction; each pass fixes one.
     for (let pass = 0; tree?.rootNode.hasError === true && pass < 4; pass += 1) {
@@ -62,7 +82,7 @@ function parseClean(parser: Parser, line: string, known: ReadonlySet<string>): R
       if (moved === null) break;
       tree.delete();
       source = moved.line;
-      tree = parser.parse(source);
+      tree = parseTree(parser, source);
       // Proof that the moved text was a heredoc and not, say, part of a quoted text.
       if (tree?.rootNode.descendantForIndex(moved.at, moved.at)?.parent?.type !== 'heredoc_redirect') throw new Unreadable('syntax');
     }

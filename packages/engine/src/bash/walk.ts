@@ -52,13 +52,16 @@ type State = Readonly<{
 /** With more possible folders than this we stop listing them and ask. */
 const MAX_FOLDERS = 8;
 
+/** All paths of one line together, in characters. A long folder in front of thousands of names is slow to judge. */
+const MAX_PATH_TEXT = 2_000_000;
+
 /** Changing one of these changes what `~`, `$PWD` or `cd x` mean. */
 const PLACES = /^(HOME|PWD|CDPATH|cdpath)(?!\w)/;
 
 /** Programs whose words can set a variable. */
 const SETS_VARIABLES = new Set(['export', 'declare', 'typeset', 'local', 'readonly', 'unset', 'read', 'getopts', 'printf', 'let', 'mapfile', 'readarray']);
 
-/** How deep commands inside text (`bash -c`, `eval`, backticks) may go. */
+/** How deep commands inside commands (`bash -c`, `eval`, backticks, `find -exec`) may go. */
 const MAX_DEPTH = 8;
 
 /** Words with a meaning of their own at the start of a command. As a program name they are a misreading. */
@@ -75,6 +78,7 @@ export class Walker {
   private source = '';
   private dashes = new Set<number>();
   private depth = 0;
+  private pathText = 0;
   private state: State;
 
   // Some things make what we read uncertain only in combination, and maybe later
@@ -100,23 +104,30 @@ export class Walker {
 
   /** Read a line, or text that a shell will run as a line. */
   private line(text: string, single = false): void {
+    this.deeper(() => {
+      const { source, dashes } = this;
+      const reading = readTree(this.parser, text);
+      this.source = reading.source;
+      this.dashes = reading.dashes;
+      try {
+        if (single && reading.tree.rootNode.namedChildCount > 1) throw new Unreadable('unsupported');
+        this.statements(reading.tree.rootNode.children);
+        // A `-` that no command claimed is something we do not understand.
+        if (this.dashes.size > 0) throw new Unreadable('unsupported');
+      } finally {
+        reading.tree.delete();
+        this.source = source;
+        this.dashes = dashes;
+      }
+    });
+  }
+
+  /** Go one level into commands inside commands. An error ends the whole line, so nothing is put back then. */
+  private deeper(run: () => void): void {
     if (this.depth >= MAX_DEPTH) throw new Unreadable('too-deep');
-    const { source, dashes } = this;
-    const reading = readTree(this.parser, text);
     this.depth += 1;
-    this.source = reading.source;
-    this.dashes = reading.dashes;
-    try {
-      if (single && reading.tree.rootNode.namedChildCount > 1) throw new Unreadable('unsupported');
-      this.statements(reading.tree.rootNode.children);
-      // A `-` that no command claimed is something we do not understand.
-      if (this.dashes.size > 0) throw new Unreadable('unsupported');
-    } finally {
-      reading.tree.delete();
-      this.depth -= 1;
-      this.source = source;
-      this.dashes = dashes;
-    }
+    run();
+    this.depth -= 1;
   }
 
   // ---- Statements --------------------------------------------------------
@@ -564,7 +575,9 @@ export class Walker {
 
       for (const inside of findCommands(words)) {
         this.isolated(() => {
-          this.run([], [inside.words], null);
+          this.deeper(() => {
+            this.run([], [inside.words], null);
+          });
         }, { home, here: inside.elsewhere ? [UNKNOWN] : here });
       }
 
@@ -625,10 +638,11 @@ export class Walker {
 
   private fileRedirect(node: Node, draft: Draft): void {
     // `{fd}>f` names a descriptor in some shells and is a word in others.
-    const before = this.source.slice(0, node.startIndex);
-    if (/(^|[^$])\{\w+\}$/.test(before)) throw new Unreadable('unsupported');
+    const last = this.source.charAt(node.startIndex - 1);
+    const brace = last === '}' ? this.source.lastIndexOf('{', node.startIndex) : -1;
+    if (brace !== -1 && this.source.charAt(brace - 1) !== '$' && /^\w+$/.test(this.source.slice(brace + 1, node.startIndex - 1))) throw new Unreadable('unsupported');
     // `a2>f` is the word `a2`, never descriptor 2.
-    if (node.children[0]?.type === 'file_descriptor' && /[^\s;&|(){}]$/.test(before)) throw new Unreadable('unsupported');
+    if (node.children[0]?.type === 'file_descriptor' && /[^\s;&|(){}]/.test(last)) throw new Unreadable('unsupported');
     // In `cp a -2>f` the grammar takes `-2` for a descriptor. The shell passes `-2` to cp.
     if (node.children.some((child) => child.type === 'file_descriptor' && !/^\d+$/.test(child.text))) throw new Unreadable('unsupported');
     const parts = node.children.filter((child) => child.type !== 'file_descriptor');
@@ -691,7 +705,10 @@ export class Walker {
   }
 
   private addFile(access: 'Read' | 'Write', path: string, from: TextFile['from']): void {
-    if (path !== '/dev/null') this.found.files.push({ access, path, from });
+    if (path === '/dev/null') return;
+    this.pathText += path.length;
+    if (this.pathText > MAX_PATH_TEXT) throw new Unreadable('too-long');
+    this.found.files.push({ access, path, from });
   }
 
   /** Read a heredoc. Everything on its first line after `<<EOF` sits inside it in the tree. */
@@ -768,10 +785,10 @@ export class Walker {
   /** The body as the program receives it. Commands inside an unquoted body run, so they are walked. */
   private heredocText(text: string, start: number, node: Node | undefined, quoted: boolean): string {
     if (quoted) return text;
-    const pieces = (node?.children ?? []).filter((child) => child.type !== 'heredoc_content');
+    const pieces = new Map((node?.children ?? []).filter((child) => child.type !== 'heredoc_content').map((child) => [child.startIndex - start, child]));
     let out = '';
     for (let i = 0; i < text.length; i += 1) {
-      const piece = pieces.find((child) => child.startIndex === start + i);
+      const piece = pieces.get(i);
       const char = text.charAt(i);
       if (char === '\\') {
         const next = text.charAt(i + 1);

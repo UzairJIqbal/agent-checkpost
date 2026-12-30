@@ -95,7 +95,7 @@ Defaults I picked. Tell me if one is wrong:
 - **A function's body is always checked,** even if the function is never called. Stricter and simpler than tracking calls.
 - **Redirects:** `>`, `>>`, `>|`, `&>`, `&>>` and `>& file` are Write; `<` is Read. `>&` is not a file only when a digit or `-` follows (`2>&1`, `>&-`). `/dev/null` is ignored. The grammar cannot parse `<>`, so it denies.
 - **`>!` (also `>>!`, `>&!`, `&>!`) is read both ways:** zsh writes the word after `!`, bash writes a file named `!`. Both files are sent.
-- **Limits:** a line over 100,000 characters, or nesting deeper than 8 (`bash -c` inside `bash -c`), denies. Because the time per call must have a ceiling. The numbers are a starting point; step 8 measures them.
+- **Limits:** a line over 100,000 characters, or nesting deeper than 8 (`bash -c` inside `bash -c`), denies. Because the time per call must have a ceiling. Step 8 kept both numbers and added the smaller limits listed under "Found by measuring".
 - **An empty line or only a comment denies,** as the engine already does for a call with no commands.
 
 ## Context
@@ -256,6 +256,17 @@ These answers are worked out by hand from the design. Step 7 turns each row into
 | `trap '-a; rm x' EXIT` | read as a flag | parsed as commands |
 | `[[a > f ]]`, `[ a` over several lines, `<<'EOF'}`, `{a>b}`, `time else`, `>&-2`, `cp a -2>f`, `>&"a'b'"`, `>! f cmd` | the grammar and the shells disagree | deny, all rare |
 
+**Found by measuring the longest lines in step 8.** A check that takes too long is a failed hook, so each of these needed a fix or a limit. Times are for a line of about 99,000 characters:
+
+| Shape | Time before | What we do |
+|---|---|---|
+| `cd a; cd a; …` | 98 s, because the folder name kept growing | a folder over 1,024 characters (the macOS limit) is unknown |
+| a line full of syntax errors | 55 s, in the grammar's own repair work | stop after a fixed amount of repair and deny; a count, not a clock, so the answer never changes |
+| a very long folder, then thousands of files | 44 s, in `decide` | deny when all paths together pass 2,000,000 characters |
+| `=~a=~a…` in one word | 15 s | skip what is already unknown |
+| a heredoc full of `$a` | 11 s | look pieces up by position |
+| `xargs xargs xargs …`, `find -exec find -exec …` | not measured: each level copies the rest of the line | deny more than 15 wrappers, or more than 8 levels |
+
 **The plan 02 checklist:**
 
 - **Covered here:** wrappers and the program's folder, redirects, file arguments, `$HOME`, `$( )`, backticks, quoted `~`. Also `find -exec`, `env -S`, `trap` and alias text, which are parsed again.
@@ -292,7 +303,15 @@ Measured on this Mac: Node 24.17.0, a new process each time, medians.
 - **A Bash call costs about 18 ms more if the hook sets two V8 settings, and about 160 ms more if it does not.** Other calls cost nothing more. Parsing one more line in a running process takes about 0.013 ms, which is what replay will pay.
 - **Where the 160 ms went:** V8 compiles the WASM a second time to make it faster, and Node waits for that before it exits. A process that parses one line never benefits. Turning it off needs both `--no-wasm-tier-up` and `--no-wasm-dynamic-tiering`; either one alone changed nothing.
 - **The caller sets them, not the engine,** since they affect the whole process. The hook should; replay should not. *Risk:* V8 settings can change between Node versions, and the penalty is only time, so the hook plan should measure again.
-- These numbers cover loading and parsing, not the tree walk, which does not exist yet. Step 8 measures the real thing.
+- These numbers cover loading and parsing only. Step 8 measured the whole check (read the rules, load, parse, walk, decide). By then the Mac was on battery in Low Power Mode, where even an empty Node takes twice as long, so compare the rows with each other and not with the table above. Medians of 30 new processes, 50 rules:
+
+| Process, in Low Power Mode | Time |
+|---|---|
+| Empty Node | 85 ms |
+| A `Read` call | 140 ms |
+| `cd packages/engine && pnpm test 2>&1 \| tail -20`, no tuning | 453 ms |
+| The same, with two V8 settings | **175 ms** |
+| A commit with a 200-line message, with two V8 settings | 169 ms |
 
 ### New dependencies
 
@@ -313,7 +332,7 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 - [x] 5. Wrappers and text parsed again: `bash -c`, `eval`, `xargs`, `find -exec`, and the commit message case. Check: each has a dangerous case and a look-alike.
 - [x] 6. Files and `cd`. Check: `cd .. && cat .env`, `cd x; cat .env`, `(cd x); cat .env`, `cd $X && cat .env`.
 - [x] 7. The twelve examples, and the differential test: harmless lines that print a marker run in real zsh and bash in an empty temporary folder **[starts a process]**. Whenever the marker appears, the parser must have found that command, or the answer must be ask or deny. Check: passes in both shells.
-- [ ] 8. Measure time per call, the longest allowed line and the deepest nesting. Check: numbers in `Result`.
+- [x] 8. Measure time per call, the longest allowed line and the deepest nesting. Check: numbers in `Result`.
 - [ ] 9. Run all checks, fill in `Result`, propose AGENTS.md edits.
 
 ## Files
@@ -349,7 +368,9 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 
 ## Result
 
-Filled in at close-out.
+- **Time per call (step 8):** in Low Power Mode a Bash call takes 175 ms in all, 35 ms more than a `Read` call, with the two V8 settings; without them, 313 ms more. See "Cost". Not measured yet: the whole check on mains power.
+- **Longest line:** 100,000 characters stays the limit. About 65 kinds of line at 99,000 characters all finish, parse and decide together, in about 2 seconds or less. The slowest is `cd a; cd a; …` at 2.1 seconds. A file or commit message of that size written through a heredoc takes under 10 ms.
+- **Deepest nesting:** commands inside text (`eval`, `bash -c`) stop at 8 levels and wrappers at 15. Ordinary nesting goes much further: 200 levels of `$( )` and 1,000 of `if` still pass; all six kinds I tried deny at 5,000. The slowest took 148 ms. A line that joins about 2,500 commands with `&&` also denies as too deep; 626 is fine.
 
 ## What we learned
 

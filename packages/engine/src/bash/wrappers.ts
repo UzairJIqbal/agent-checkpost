@@ -2,6 +2,7 @@
 // (`bash -c "rm x"`). Pure: words in, the inner words or text out.
 // Words are plain text in which UNKNOWN stands for what we cannot know.
 import { UNKNOWN } from '../match.js';
+import { Unreadable } from './words.js';
 
 type Wrapper = {
   /** Short flags without a value, and with one. `flags: 'nS'` means `-n` and `-S`. */
@@ -77,12 +78,16 @@ export function programName(word: string | undefined): string {
   return (word ?? '').slice((word ?? '').lastIndexOf('/') + 1).toLowerCase();
 }
 
+/** Nobody stacks this many wrappers. Each one keeps a copy of the words, so `xargs xargs xargs …` would fill the memory. */
+const MAX_FORMS = 16;
+
 /** Take the wrappers off one by one. */
 export function unwrap(written: string[]): Inner {
   const inner: Inner = { forms: [written], words: written, local: true, repeated: false, folder: null, assigns: [] };
   for (;;) {
     const next = bareProgram(inner) ?? unwrapOnce(inner);
     if (next === null) return inner;
+    if (inner.forms.length >= MAX_FORMS) throw new Unreadable('too-deep');
     inner.forms.push(next);
     inner.words = next;
   }
