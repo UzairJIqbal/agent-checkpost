@@ -72,6 +72,7 @@ Safety rests on these. Never break one without asking; every plan says which it 
 6. **Redact before output leaves us.** A known secret value in tool output becomes `*****` before the model sees it, and before anything is logged.
 7. **Parse commands, never regex them.** Every command inside `&&`, `|`, `$( )` and `bash -c` is checked. The strictest answer wins for the whole call: deny > ask > no decision > allow, so one allowed command never hides an unknown one.
    - **A value we cannot know before the command runs** (`$FOLDER`, `$(...)`, a glob like `.e*`) answers ask, unless a rule denies it. An allow rule cannot cover it, because we cannot say what it would allow. `$HOME`, `$PWD` and `~` are known.
+   - **A variable or git setting that holds code, and code in a quoted array index,** answers ask unless a rule denies it.
    - **A line the parser cannot parse still denies** (invariant 2).
    - **A file named as an argument can only make the answer stricter.** Only a redirect's file must be allowed too.
    - **An ask or deny on Edit also applies to files written from Bash.**
