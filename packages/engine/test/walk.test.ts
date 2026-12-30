@@ -164,3 +164,20 @@ it('nesting deeper than 8 is refused', () => {
   expect(refused(nest(3))).toBeUndefined();
   expect(refused(nest(9))).toBe('too-deep');
 });
+
+describe('misreadings that random lines found', () => {
+  it.each([
+    '[[a > f ]]', '[[ a]]', "sh <<'EOF'}\nls\nEOF}", 'echo >&-2', 'cp a -2>&1f', 'echo >&2\\a', '>! f ls', 'echo {a>b}', '[ a\nls\n]', 'time else', 'time ! {', `echo >&2"'a"`,
+  ])('denied: %s', (line) => {
+    expect(parse(line).problem).toBeDefined();
+  });
+
+  it.each(['[[ a > f ]]', '[[ (a) ]]', "cat <<'EOF'\nls\nEOF", 'echo >&-', 'echo a >&2', 'echo >! f', 'echo {a,b}>c', 'echo a > {b,c}', 'echo a > ${X}', '[ a \\\n = b ]', 'echo time else', 'time ls else', 'echo >&"a"'])('look-alike: %s', (line) => {
+    expect(parse(line).problem).toBeUndefined();
+  });
+
+  it('`>&2-` writes a file named `2-` in zsh', () => {
+    expect(redirects('echo a >&2-')).toEqual(['Write /Users/dev/app/2-']);
+    expect(redirects('echo a >&2')).toEqual([]);
+  });
+});

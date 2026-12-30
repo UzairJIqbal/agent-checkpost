@@ -48,7 +48,7 @@ export function answer(line: string, rules: string[], start: Partial<Start> = {}
   });
   const loaded = loadRules(`version: 1\nrules:\n${yaml.join('\n')}\n`);
   if (!loaded.ok) throw new Error(JSON.stringify(loaded.problems));
-  return decide(parse(line, start), loaded, { cwd: CWD, home: HOME }).decision;
+  return decide(parse(line, start), loaded, { cwd: start.cwd ?? CWD, home: start.home ?? HOME }).decision;
 }
 
 function form(one: { assign: Word[]; words: Word[] } | undefined): string {

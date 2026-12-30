@@ -241,6 +241,21 @@ These answers are worked out by hand from the design. Step 7 turns each row into
 | a heredoc with an indented line that is only the end word | the heredoc has ended there | deny (the text must use another end word) |
 | `for PATH in /tmp/evil` | only a loop | also sent as `PATH=/tmp/evil` |
 
+**Found by the differential test in step 7,** after our own tests all passed:
+
+| Trick or surprise | What went wrong | What we do |
+|---|---|---|
+| `time ! rm x`, `time A=1 rm x` | read as a program named `!` or `A=1` | skip them; the rest is the command |
+| zsh `env =rm x` | `=rm` was read as a variable | a variable needs a name before the `=` |
+| `cd x && a 2>&1 \| b` (everyday) | the grammar puts the `cd` inside the pipe | run the left part first, then the pipe |
+| `cd x && a &`, `cd x && a > f 2>&1 &` | in zsh the `cd` runs in this shell, in bash it does not | both folders count |
+| `a <<EOF \|\| cd x && b` | the end folder was taken as certain | both outcomes count |
+| `a <<EOF \| cd x && b` | bash runs the piped `cd` in a copy of the shell, zsh does not | ask |
+| `echo a >&2-` | read as closing descriptor 2; zsh writes a file named `2-` | also a file |
+| `cp a -f`, `touch a -f` | read as a flag; on macOS flags end at the first file | also checked as a file |
+| `trap '-a; rm x' EXIT` | read as a flag | parsed as commands |
+| `[[a > f ]]`, `[ a` over several lines, `<<'EOF'}`, `{a>b}`, `time else`, `>&-2`, `cp a -2>f`, `>&"a'b'"`, `>! f cmd` | the grammar and the shells disagree | deny, all rare |
+
 **The plan 02 checklist:**
 
 - **Covered here:** wrappers and the program's folder, redirects, file arguments, `$HOME`, `$( )`, backticks, quoted `~`. Also `find -exec`, `env -S`, `trap` and alias text, which are parsed again.

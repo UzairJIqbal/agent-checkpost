@@ -45,10 +45,10 @@ export function filesOf(words: string[]): Candidate[] {
   const name = programName(words[0]);
   const args = words.slice(1);
   if (NO_FILES.has(name)) return [];
-  if (READS.has(name)) return simple(args, ['Read']);
-  if (WRITES.has(name)) return simple(args, ['Write']);
+  if (READS.has(name)) return [...simple(args, ['Read']), ...lateFlags(args, 'Read')];
+  if (WRITES.has(name)) return [...simple(args, ['Write']), ...lateFlags(args, 'Write')];
   if (WRITES_AFTER_FIRST.has(name)) return simple(withoutFirst(args), ['Write']);
-  if (COPIES.has(name)) return copies(name, args);
+  if (COPIES.has(name)) return [...copies(name, args), ...lateFlags(args, 'Write')];
   if (Object.hasOwn(PATTERN_FIRST, name)) return patternFirst(name, args);
   if (name === 'find') return find(args);
   if (name === 'git' || name === 'gh') return messages(name, args);
@@ -66,6 +66,12 @@ function simple(args: string[], access: Candidate['access'][]): Candidate[] {
     if (flags && isFlag(word)) return guess(word);
     return word === '' ? [] : access.map((one) => ({ access: one, path: word, from: 'argument' as const }));
   });
+}
+
+/** On macOS flags end at the first file: `cp a -f` writes a file named `-f`. */
+function lateFlags(args: string[], access: Candidate['access']): Candidate[] {
+  const first = args.findIndex((word) => !isFlag(word));
+  return first === -1 ? [] : args.slice(first).filter(isFlag).map((path) => ({ access, path, from: 'guess' }));
 }
 
 function copies(name: string, args: string[]): Candidate[] {
