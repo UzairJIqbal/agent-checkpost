@@ -1,6 +1,6 @@
 # 03 · Bash parser
 
-Status: approved
+Status: done
 
 <!-- review → approved → done, or dropped. Only the owner approves. -->
 
@@ -333,7 +333,7 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 - [x] 6. Files and `cd`. Check: `cd .. && cat .env`, `cd x; cat .env`, `(cd x); cat .env`, `cd $X && cat .env`.
 - [x] 7. The twelve examples, and the differential test: harmless lines that print a marker run in real zsh and bash in an empty temporary folder **[starts a process]**. Whenever the marker appears, the parser must have found that command, or the answer must be ask or deny. Check: passes in both shells.
 - [x] 8. Measure time per call, the longest allowed line and the deepest nesting. Check: numbers in `Result`.
-- [ ] 9. Run all checks, fill in `Result`, propose AGENTS.md edits.
+- [x] 9. Run all checks, fill in `Result`, propose AGENTS.md edits.
 
 ## Files
 
@@ -368,10 +368,22 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 
 ## Result
 
+- `@agent-checkpost/engine/bash` exports `createBashParser({ runtime, grammar })`; its `parse(line, { cwd, home, shell })` returns the call that `decide` judges. Nothing calls it yet: the hook and replay plans will.
+- **Files:** in `packages/engine/src/bash/`, `tree.ts` (parsing, the syntax allowlist), `words.ts` (quotes, unknown pieces), `walk.ts` (the walk through a line), `wrappers.ts`, `files.ts` (which words are files), `folders.ts` (`cd`) and `index.ts`. `walk.ts` is over 1,000 lines, because most corrections live there; splitting it is a possible later clean-up.
+- **Tests:** 701 pass in the whole repo. The twelve examples are tests, word for word. An ask or deny on Edit also stops `echo > X`.
+- **Differential test:** the normal test run uses a small set. The full set (about 2.5 minutes, `DIFFERENTIAL=all`) passed on the final code with three new random seeds, 15, 16 and 17, in real zsh and bash.
+- **Mutation check:** two redirect corrections were removed, one at a time. Not giving words back to `rm >x -rf ~` failed 5 tests; reading only `!` in `>! .env` failed 3. Both were also caught by the real shells, not only by our own examples.
+- **Dependencies added:** `web-tree-sitter` 0.27.3 and, for development, `tree-sitter-bash` 0.25.1, as approved. Its install script never runs.
 - **Time per call (step 8):** in Low Power Mode a Bash call takes 175 ms in all, 35 ms more than a `Read` call, with the two V8 settings; without them, 313 ms more. See "Cost". Not measured yet: the whole check on mains power.
 - **Longest line:** 100,000 characters stays the limit. About 65 kinds of line at 99,000 characters all finish, parse and decide together, in about 2 seconds or less. The slowest is `cd a; cd a; …` at 2.1 seconds. A file or commit message of that size written through a heredoc takes under 10 ms.
 - **Deepest nesting:** commands inside text (`eval`, `bash -c`) stop at 8 levels and wrappers at 15. Ordinary nesting goes much further: 200 levels of `$( )` and 1,000 of `if` still pass; all six kinds I tried deny at 5,000. The slowest took 148 ms. A line that joins about 2,500 commands with `&&` also denies as too deep; 626 is fine.
 
 ## What we learned
 
-Filled in at close-out.
+- **Our own examples were not enough.** Every hand-written test passed before the differential test ran, and it still found the ten rows in the second-to-last table. Comparing with the real shell is the only check that does not share our own mistakes.
+- **A tree without errors is not a correct tree.** The grammar misplaces words, redirects and heredoc text without saying so. The allowlist of syntax types is what keeps a new surprise from slipping through.
+- **zsh and bash disagree more than expected,** even on everyday lines (`cd x && a &`). When they do, both readings are judged.
+- **Slow is a kind of failure.** A line within the length limit could take 98 seconds. Test the longest line of every shape, not only one long line.
+- **A test that runs real shells needs its own guard.** Random lines are not harmless just because their parts are: a deleted letter turned `exec` into `ex`, an editor. No harm was done. The test's `PATH` now holds only harmless programs, each shell runs in a nested temporary folder, and the whole process group is stopped at the timeout, because `coproc` had left shells running. The guard must also fail loudly: at first it skipped harmless lines without saying so.
+- **Two V8 settings matter more than our own code.** Without them a Bash call takes 278 ms longer in Low Power Mode.
+- **What people will notice when writing rules:** an allow on `./deploy.sh` or `node_modules/.bin/tsc` alone gives no decision, because the form without the folder (`deploy.sh`, `tsc`) needs an allow too. Programs that start others but are not in the wrapper table (`su`, `ssh`, `script`, `arch`, `stdbuf`) are judged as written.
