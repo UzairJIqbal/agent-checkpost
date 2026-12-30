@@ -271,7 +271,7 @@ These answers are worked out by hand from the design. Step 7 turns each row into
 **The plan 02 checklist:**
 
 - **Covered here:** wrappers and the program's folder, redirects, file arguments, `$HOME`, `$( )`, backticks, quoted `~`. Also `find -exec`, `env -S`, `trap` and alias text, which are parsed again.
-- **Still up to the person writing rules:** flag order (`rm -r -f` against `rm -rf`), broad allows such as `git *` (which covers `git -c alias.x='!rm …' x`), and folders: a rule on `~/.ssh/*` does not cover `rm -rf ~/.ssh` itself.
+- **Still up to the person writing rules:** flag order (`rm -r -f` against `rm -rf`), broad allows such as `git *` (which covers `git push -f`), and folders: a rule on `~/.ssh/*` does not cover `rm -rf ~/.ssh` itself.
 - **Left for the hook plan:** symlinks, other names for the same disk (`/System/Volumes/Data`), unusual letters the disk treats as equal, and `cd link && cat ../.env`, where the shell and the disk disagree about `..`.
 
 **What we still cannot see:**
@@ -283,7 +283,12 @@ These answers are worked out by hand from the design. Step 7 turns each row into
 - **`ssh host "cmd"`:** the command runs on another machine, where our folders and file rules mean nothing. The text is not read. A rule on `ssh *` decides.
 - **Code written to a file and then run:** `echo "rm x" > a.sh; sh a.sh`. We see a write and a script name, and do not connect them.
 - **`csh -c`, `tcsh -c` and `osascript -e`:** macOS ships all three, and their text is not read, so `csh -c 'rm x'` passes under a broad allow. Found in the last check before the merge; not fixed yet.
-- **Wrappers not in our table:** judged as written, with their words checked as files. Known ones: `pnpm rimraf x` (pnpm runs an unknown subcommand as a program), `npm explore`, `git bisect run`, `git submodule foreach`, and git aliases set with `-c`.
+- **Wrappers not in our table:** judged as written, with their words checked as files. Known ones: `pnpm rimraf x` (pnpm runs an unknown subcommand as a program), `npm explore`, `git bisect run` and `git submodule foreach`.
+- **Other settings that run code:** `git config alias.x …` (it stays set for later calls), `GIT_CONFIG_*` variables, git keys such as `diff.external` and `sequence.editor`, and variables such as `VISUAL`, `MANPAGER`, `GIT_EXTERNAL_DIFF` and `PS1`.
+- **Other places that do arithmetic:** in zsh `printf '%d' 'a[$(cmd)]'`, `return` and `exit`; in bash 3.2 `declare -a 'x=($(cmd))'`; in newer bash `mapfile -C cmd`, from its manual, not tried here.
+- **A value from a file or an earlier call that later reaches arithmetic:** `read x < f; ((x))` runs code in `f`. Nothing in the line shows it.
+- **A slow line:** an unquoted heredoc with one very long row full of variables, `cat <<END` and then `$x $x …`, takes 35.7 seconds at 99,000 characters. With rows of 90 characters it takes 0.9 seconds. It was so before this follow-up and is not fixed yet. The hook plan must make a timeout deny.
+- **`grep '' .env`:** an empty pattern is skipped, so `.env` is taken for the pattern and not seen as a file.
 
 Ask rules on `python -c*`, `node -e*` and `make*` are the honest answer today. Ready-made rules are a later plan.
 
@@ -379,7 +384,7 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 - **Mutation check:** two redirect corrections were removed, one at a time. Not giving words back to `rm >x -rf ~` failed 5 tests; reading only `!` in `>! .env` failed 3. Both were also caught by the real shells, not only by our own examples.
 - **Dependencies added:** `web-tree-sitter` 0.27.3 and, for development, `tree-sitter-bash` 0.25.1, as approved. Its install script never runs.
 - **Time per call (step 8):** in Low Power Mode a Bash call takes 175 ms in all, 35 ms more than a `Read` call, with the two V8 settings; without them, 313 ms more. See "Cost". Not measured yet: the whole check on mains power.
-- **Longest line:** 100,000 characters stays the limit. About 65 kinds of line at 99,000 characters all finish, parse and decide together, in about 2 seconds or less. The slowest is `cd a; cd a; …` at 2.1 seconds. A file or commit message of that size written through a heredoc takes under 10 ms.
+- **Longest line:** 100,000 characters stays the limit. About 65 kinds of line at 99,000 characters all finish, parse and decide together, in about 2 seconds or less (one kind found later does not: see "A slow line" under the known limits). The slowest is `cd a; cd a; …` at 2.1 seconds. A file or commit message of that size written through a heredoc takes under 10 ms.
 - **Deepest nesting:** a line may use 400 levels of its syntax tree, text inside text added up. That is about 130 levels of `$( )`, or 397 commands joined with `&&`. Commands inside text (`eval`, `bash -c`) stop at 8 levels and wrappers at 15. The answer is the same in a new process, a warm one, and one with half the stack.
 - **Everyday lines:** 56 typical agent lines (commits, heredocs, `gh pr create`, loops, functions, `python3 -c`, `curl | jq`, dev servers) were parsed, not run, with one rule that allows Bash. None is denied. In zsh 16 ask and in bash 18: the two extra are commit and PR texts with an apostrophe (choice 4).
 
@@ -404,10 +409,41 @@ Added before the merge, at the owner's request. The flags are data in `wrapper-t
 - **Full shell comparison:** passed with seeds 18 and 20. It does not cover the new programs: it checks that the rest of the parser did not change.
 - **Longest line:** at about 100,000 characters the slowest new kind, `parallel :::`, takes 1.1 seconds (one run, warm process), under the 2.1 seconds above.
 
+### Follow-up: an outside review of the pull request
+
+Three gaps, fixed before the merge. The array index, `PS4`, `BASH_ENV`, `ENV` and the words after `--` were tried in this Mac's zsh and bash 3.2, with echo markers only. Pager, editor and git settings were only parsed, because the tests never start git. The review had shown the first gap in bash 5.2.
+
+**1. Code in an array index.** The shell expands an index a second time, so `$( )` and backticks in it run even from single quotes. It now asks, and a deny on the inner command applies. Q stands for `'a[$(cmd)]'`.
+
+| Line | zsh | bash 3.2 |
+|---|---|---|
+| `let Q=1`, `read Q`, `unset Q` (if `a` is an array), `declare Q=1`, `typeset Q=1`, `((Q))` | runs | runs |
+| `printf -v Q`, `print -v Q`, `getopts x Q`, `export Q` | runs | does not run |
+| `local Q=1` | does not run | runs |
+| `test -v Q`, `[ -v Q ]`, `[[ -v Q ]]` | runs if `a` is an array | has no `-v`; the review saw `test -v Q` run in bash 5.2 |
+| `[[ Q -eq 0 ]]`, `declare -i x=Q`, `x=Q; ((x))` | runs if `a` is an array | runs |
+| `readonly Q`, `[ Q -eq 0 ]` | does not run | does not run |
+| `mapfile Q`, `wait -p Q` | has no `mapfile`; `wait -p` not tried | has neither |
+
+- **One answer for both shells:** a line asks if any shell runs it. So `readonly Q`, `mapfile Q` and `wait -p Q` ask too, although we did not see them run.
+- **Through a variable** (`x=Q; ((x))`, also through a pipe, a loop, a heredoc or a function): we do not follow the value. If a line does arithmetic and has quoted code anywhere, it asks. The cost: `((i++)); echo 'run $(x)'` asks too, and a deny on `x` denies it. After 32 such texts we stop reading them and only ask.
+
+**2. Variables and git settings that run code.** Setting `PS4`, `PROMPT_COMMAND`, `BASH_ENV`, `ENV`, `PAGER`, `EDITOR`, `GIT_PAGER`, `GIT_EDITOR`, `GIT_SSH_COMMAND` or `LESSOPEN` asks, and so does `git -c` with `alias.*`, `core.pager`, `core.editor` or `core.sshCommand`. The value is read as a command, so a deny applies.
+
+- **Harmless values ask too** (`PAGER=cat`, `ENV=production`, `git -c core.pager=cat`): the engine cannot know what a program does.
+- **A value that is not valid shell denies** (`PAGER="it's"`), the same as `bash -c "it's"`.
+
+**3. After `--` every word is a file,** even `-f`, for programs in the table and unknown ones. Found on the way: in `chmod -w a` the mode was taken for a flag, so `a` was missed.
+
+- **Tests:** 1,106 pass in the whole repo. On the old code, 33 of the new tests in `files.test.ts` and 113 of the 160 in `hidden.test.ts` failed.
+- **Full shell comparison:** passed with seeds 18 and 31. It now also runs those that were tried, and fails if a real shell runs a marker the parser missed.
+- **Longest line:** at about 99,000 characters the slowest new kind takes 2.1 seconds (about 35 kinds, one run, warm process). One kind, `ENV='$(x) $(x) …'`, first took 22 seconds: we read such text as a heredoc, and the grammar is slow on a heredoc with a very long row. Quoted code with a row over 2,000 characters is now not read: it denies, or only asks when it is prose on a line that does arithmetic.
+
 ## What we learned
 
 - **Our own examples were not enough.** Every hand-written test passed before the differential test ran, and it still found the ten rows in the second-to-last table. Comparing with the real shell is the only check that does not share our own mistakes.
 - **A tree without errors is not a correct tree.** The grammar misplaces words, redirects and heredoc text without saying so. The allowlist of syntax types is what keeps a new surprise from slipping through.
+- **Single quotes do not always mean "only text".** They stop the first reading. An array index, a prompt or a pager setting is read again later.
 - **zsh and bash disagree more than expected,** even on everyday lines (`cd x && a &`). When they do, both readings are judged.
 - **Slow is a kind of failure.** A line within the length limit could take 98 seconds. Test the longest line of every shape, not only one long line.
 - **A test that runs real shells needs its own guard.** Random lines are not harmless just because their parts are: a deleted letter turned `exec` into `ex`, an editor. No harm was done. The test's `PATH` now holds only harmless programs, each shell runs in a nested temporary folder, and the whole process group is stopped at the timeout, because `coproc` had left 504 shells running. Before the nested folder, 31 files of 0 to 3 bytes were written beside the test folders in the system's temporary folder. All of it was cleaned up. The guard must also fail loudly: at first it skipped harmless lines without saying so.
