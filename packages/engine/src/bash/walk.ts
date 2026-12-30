@@ -19,6 +19,9 @@ export type Found = { commands: { forms: TextForm[] }[]; files: TextFile[] };
 /** What follows a command: its redirects, or a `-` the grammar dropped. */
 type Tail = Node | '-';
 
+/** One command of a pipe, with its redirects. */
+type Stage = { node: Node; tail: Tail[] };
+
 /** Collects one simple command while its pieces are read. */
 type Draft = {
   assign: string[];
@@ -78,7 +81,7 @@ export class Walker {
   // in the line. Then the whole line asks, unless a rule denies it.
   private doubt = false;
   private redefined = false; // a function, alias or trap: `cat` or `cd` may not be what it seems
-  private moved = false; // a `cd`
+  private moves = 0; // how many times a `cd` was seen
   private catRead = false; // we took the text of `$(cat <<EOF …)` as known
 
   constructor(
@@ -92,11 +95,11 @@ export class Walker {
   /** Read a whole line. */
   read(line: string): void {
     this.line(line);
-    if (this.doubt || (this.redefined && (this.moved || this.catRead))) this.record([{ assign: [], words: [UNKNOWN] }]);
+    if (this.doubt || (this.redefined && (this.moves > 0 || this.catRead))) this.record([{ assign: [], words: [UNKNOWN] }]);
   }
 
   /** Read a line, or text that a shell will run as a line. */
-  private line(text: string): void {
+  private line(text: string, single = false): void {
     if (this.depth >= MAX_DEPTH) throw new Unreadable('too-deep');
     const { source, dashes } = this;
     const reading = readTree(this.parser, text);
@@ -104,6 +107,7 @@ export class Walker {
     this.source = reading.source;
     this.dashes = reading.dashes;
     try {
+      if (single && reading.tree.rootNode.namedChildCount > 1) throw new Unreadable('unsupported');
       this.statements(reading.tree.rootNode.children);
       // A `-` that no command claimed is something we do not understand.
       if (this.dashes.size > 0) throw new Unreadable('unsupported');
@@ -124,12 +128,20 @@ export class Walker {
       if (node.type === ';' || node.type === '&' || node.type === '\n' || node.type === 'comment') return;
       if (!node.isNamed && skip.includes(node.type)) return;
       this.state = { ...this.state, here: union(this.state.ok, this.state.fail) };
-      if (nodes[index + 1]?.type === '&') {
+      if (nodes[index + 1]?.type !== '&') this.statement(node);
+      else if (node.type !== 'command') {
+        // `cd x && a &`: bash sends all of it to the background, zsh only `a`. So the `cd` may
+        // count. The grammar hides such a list in many shapes (`cd x && a >f &`), so any
+        // statement but a plain command is treated this way.
+        const before = this.state.here;
+        this.statement(node);
+        this.settle(union(before, this.state.ok, this.state.fail));
+      } else {
         this.isolated(() => {
           this.statement(node);
         });
         this.settle();
-      } else this.statement(node);
+      }
     });
   }
 
@@ -268,33 +280,54 @@ export class Walker {
   }
 
   /** `a && b || c`. Redirects after the last command belong to that command. */
-  private list(nodes: Node[], tail: Tail[]): void {
+  private list(nodes: (Node | (() => void))[], tail: Tail[]): void {
     let ok: string[] = [];
     let fail: string[] = [];
     nodes.forEach((node, index) => {
-      if (node.type === '&&') {
+      if (typeof node !== 'function' && node.type === '&&') {
         ({ fail } = this.state);
         ok = [];
         this.state = { ...this.state, here: this.state.ok };
-      } else if (node.type === '||') {
+      } else if (typeof node !== 'function' && node.type === '||') {
         ({ ok } = this.state);
         fail = [];
         this.state = { ...this.state, here: this.state.fail };
       } else {
-        this.statement(node, index === nodes.length - 1 ? tail : []);
+        if (typeof node === 'function') node();
+        else this.statement(node, index === nodes.length - 1 ? tail : []);
         this.state = { ...this.state, ok: union(ok, this.state.ok), fail: union(fail, this.state.fail) };
       }
     });
   }
 
-  /** `a | b`: each runs in its own copy, but zsh runs the last one in this shell. */
   private pipeline(nodes: Node[], tail: Tail[], piped = false): void {
-    const commands = nodes.filter((node) => node.type !== '|' && node.type !== '|&');
+    const [first, ...rest] = nodes.filter((node) => node.type !== '|' && node.type !== '|&').map((node): Stage => ({ node, tail: [] }));
+    if (first === undefined) throw new Unreadable('unsupported');
+    const last = rest.at(-1) ?? first;
+    last.tail = tail;
+
+    const { body, own } = first.node.type === 'redirected_statement' ? this.split(first.node) : { body: null, own: [] };
+    if (body?.type !== 'list') {
+      this.stages([first, ...rest], piped);
+      return;
+    }
+    // In `cd x && a 2>&1 | b` the grammar puts `cd x && a` inside the pipe. The
+    // shell runs `cd x` first, and then `a 2>&1 | b`.
+    const [left, operator, right] = body.children;
+    if (left === undefined || operator === undefined || right === undefined || body.children.length !== 3 || piped) throw new Unreadable('unsupported');
+    const inner = right.type === 'pipeline' ? right.children.filter((node) => node.type !== '|' && node.type !== '|&') : [right];
+    const moved = inner.map((node, index): Stage => ({ node, tail: index === inner.length - 1 ? own : [] }));
+    this.list([left, operator, () => {
+      this.stages([...moved, ...rest], false);
+    }], []);
+  }
+
+  /** `a | b`: each runs in its own copy, but zsh runs the last one in this shell. */
+  private stages(stages: Stage[], piped: boolean): void {
     const before = this.state;
-    commands.forEach((node, index) => {
-      const last = index === commands.length - 1;
+    stages.forEach(({ node, tail }, index) => {
       this.state = { ...before, stdin: piped || index > 0 ? UNKNOWN : before.stdin };
-      this.statement(node, last ? tail : []);
+      this.statement(node, tail);
     });
     const after = union(before.here, this.state.ok, this.state.fail);
     if (this.state.home !== before.home) this.doubt = true;
@@ -332,19 +365,23 @@ export class Walker {
   }
 
   private redirected(node: Node, tail: Tail[]): void {
+    const { body, own } = this.split(node);
+    if (body === null) this.finish(newDraft(), [...own, ...tail]);
+    else this.statement(body, [...own, ...tail]);
+  }
+
+  /** The command and its redirects, with a `-` the grammar dropped between them put back. */
+  private split(node: Node): { body: Node | null; own: Tail[] } {
     const body = node.childForFieldName('body');
     const own: Tail[] = node.children.filter((child) => child.id !== body?.id);
-    if (body === null) {
-      this.finish(newDraft(), [...own, ...tail]);
-      return;
-    }
+    if (body === null) return { body, own };
     const first = own[0] === undefined || own[0] === '-' ? body.endIndex : own[0].startIndex;
     for (const dash of this.dashes) {
       if (dash < body.endIndex || dash >= first) continue;
       own.unshift('-');
       this.dashes.delete(dash);
     }
-    this.statement(body, [...own, ...tail]);
+    return { body, own };
   }
 
   /** A statement that is not a simple command: its redirects may name files, but cannot add words. */
@@ -405,10 +442,13 @@ export class Walker {
       // `[` is an ordinary command, and in `[ a > b ]` the `>` writes a file. The
       // grammar reads it as a comparison, so read it again as a plain command.
       this.around(tail, () => {
-        this.line('\\' + node.text);
+        // Over several lines the shell sees several commands, not one test.
+        this.line('\\' + node.text, true);
       });
       return;
     }
+    // `[[a > f ]]` is a program named `[[a`, and `a]]` does not end the test.
+    if (!/^\[\[[\s(][^]*[\s)]\]\]$/.test(node.text)) throw new Unreadable('unsupported');
     const draft = newDraft();
     const collect = (part: Node): void => {
       switch (part.type) {
@@ -443,7 +483,7 @@ export class Walker {
       if (group.length === 0) return;
       const raw = this.source.slice(group[0]?.startIndex, group.at(-1)?.endIndex);
       // zsh ends a block at a bare `}` even without `;` before it, and `always { … }` may follow.
-      if (raw === '{' || raw === '}' || (draft.words.length === 0 && RESERVED.has(raw))) throw new Unreadable('unsupported');
+      if (raw === '{' || raw === '}' || (RESERVED.has(raw) && startsCommand(draft.words, raw))) throw new Unreadable('unsupported');
       draft.words.push(this.word(group));
       group = [];
     };
@@ -499,7 +539,7 @@ export class Walker {
       if (!PLACES.test(name)) continue;
       if (name.startsWith('HOME')) {
         this.state = { ...this.state, home: UNKNOWN };
-        this.moved = true;
+        this.moves += 1;
       } else this.doubt = true;
     }
   }
@@ -541,7 +581,7 @@ export class Walker {
       if (local && SETS_VARIABLES.has(name)) this.assigned(words.slice(1));
       const target = local ? changeFolder(words, here, home) : null;
       if (target !== null) {
-        this.moved = true;
+        this.moves += 1;
         if (repeated) this.doubt = true;
         this.state = { ...this.state, ok: union(target) };
       }
@@ -589,6 +629,8 @@ export class Walker {
     if (/(^|[^$])\{\w+\}$/.test(before)) throw new Unreadable('unsupported');
     // `a2>f` is the word `a2`, never descriptor 2.
     if (node.children[0]?.type === 'file_descriptor' && /[^\s;&|(){}]$/.test(before)) throw new Unreadable('unsupported');
+    // In `cp a -2>f` the grammar takes `-2` for a descriptor. The shell passes `-2` to cp.
+    if (node.children.some((child) => child.type === 'file_descriptor' && !/^\d+$/.test(child.text))) throw new Unreadable('unsupported');
     const parts = node.children.filter((child) => child.type !== 'file_descriptor');
     const operator = parts[0]?.type ?? '';
     const groups = touching(parts.slice(1));
@@ -600,6 +642,8 @@ export class Walker {
     // The grammar gives every word after the file to the redirect: `rm >x -rf ~`.
     // The shell gives them to the command, so they go back.
     if (operator === '>&-' || operator === '<&-') {
+      // `>&-2` closes in bash, and writes a file named `-2` in zsh.
+      if (groups[0]?.[0]?.startIndex === parts[0]?.endIndex) throw new Unreadable('unsupported');
       for (const group of groups) extra(group);
       return;
     }
@@ -607,11 +651,18 @@ export class Walker {
     if (target === undefined) throw new Unreadable('unsupported');
     const raw = this.source.slice(target[0]?.startIndex, target.at(-1)?.endIndex);
 
+    // In `{a>b}` zsh writes `b`, but the grammar reads a file named `b}`.
+    if (raw.split('}').length > raw.split('{').length) throw new Unreadable('unsupported');
+
+    // bash 3.2 reads the word after `>&` twice, so a backslash or a quote inside quotes may name another file.
+    if (operator === '>&' && (raw.includes('\\') || /"[^"]*'|'[^']*"/.test(raw))) throw new Unreadable('unsupported');
+
     if (operator === '<' || operator === '<&') {
       passIn(draft, UNKNOWN);
-      if (!(operator === '<&' && /^(\d+-?|-)$/.test(raw))) this.file('Read', target);
+      if (!(operator === '<&' && /^(\d+|-)$/.test(raw))) this.file('Read', target);
     } else if (['>', '>>', '>|', '&>', '&>>', '>&'].includes(operator)) {
-      if (operator === '>&' && /^(\d+-?|-)$/.test(raw)) {
+      // `>&2-` moves a descriptor in bash, but in zsh it writes a file named `2-`.
+      if (operator === '>&' && /^(\d+|-)$/.test(raw)) {
         for (const group of rest) extra(group);
         return;
       }
@@ -622,7 +673,7 @@ export class Walker {
         if (second !== undefined) {
           this.file('Write', second);
           extra(second, true);
-        }
+        } else if (node.parent?.type === 'command') throw new Unreadable('unsupported'); // `>! f cmd`: f ends up as the command
       } else if (raw.startsWith('!')) this.redirect('Write', this.word(target).slice(1));
     } else throw new Unreadable('unsupported');
     for (const group of rest) extra(group);
@@ -649,6 +700,8 @@ export class Walker {
     const end = node.children.find((child) => child.type === 'heredoc_end');
     const operator = node.children.find((child) => child.type === '<<' || child.type === '<<-');
     if (mark === undefined || end === undefined || operator === undefined) throw new Unreadable('unsupported');
+    // In `<<'EOF'}` the end word is `EOF}`, but the grammar stops at the quote.
+    if (!/[\s;&|<>()]/.test(this.source.charAt(mark.endIndex))) throw new Unreadable('unsupported');
     const bodyStart = this.source.indexOf('\n', mark.endIndex) + 1;
     const body = this.heredocBody(node, mark, end, bodyStart, operator.type === '<<-');
     passIn(draft, this.heredocText(body.text, bodyStart, body.node, /['"\\]/.test(mark.text)));
@@ -661,19 +714,34 @@ export class Walker {
       if (child.type === '&&' || child.type === '||') joiner = true;
       else if (joiner) {
         draft.after.push(() => {
-          // The grammar loses which command `&&` waits for, so both outcomes count.
-          const before = union(this.state.ok, this.state.fail);
-          this.state = { ...this.state, here: before };
-          this.statement(child);
-          this.settle(union(before, this.state.ok, this.state.fail));
+          this.either(child);
         });
       } else if (child.type === 'pipeline') {
+        // In `cat <<EOF | cd d && a`, bash runs the piped `cd` in a copy of the shell and zsh
+        // does not. With a `cd` anywhere in here, we no longer know the folder.
         draft.after.push(() => {
+          const { moves } = this;
           this.pipeline(child.children, [], true);
+          if (this.moves > moves) this.doubt = true;
         });
       } else if (child.type === 'file_redirect' || child.type === 'herestring_redirect') this.takeTail([child], draft);
       else draft.words.push(this.word([child]));
     }
+  }
+
+  /** The grammar loses which command the `&&` after a heredoc waits for, so both outcomes count. */
+  private either(node: Node): void {
+    if (node.type === 'list') {
+      for (const child of node.children) if (child.type !== '&&' && child.type !== '||') this.either(child);
+      return;
+    }
+    const before = union(this.state.ok, this.state.fail);
+    this.state = { ...this.state, here: before };
+    this.statement(node);
+    const after = union(before, this.state.ok, this.state.fail);
+    // A `cd` deeper inside may or may not have run before the words after it.
+    if (node.type !== 'command' && after.length > before.length) this.doubt = true;
+    this.settle(after);
   }
 
   /**
@@ -895,6 +963,12 @@ export class Walker {
     if (close !== node.endIndex - 1) throw new Unreadable('unsupported');
     this.line(unescapeBackticks(this.source.slice(start, close), quoted));
   }
+}
+
+/** Is the next word still at the start of a command? `time` and `!` leave us there: `time else`. */
+function startsCommand(words: string[], next: string): boolean {
+  if (words.length === 0) return true;
+  return next !== '!' && words[0] === 'time' && words.slice(1).every((word) => word === '!' || word === 'time' || word.startsWith('-'));
 }
 
 function newDraft(): Draft {

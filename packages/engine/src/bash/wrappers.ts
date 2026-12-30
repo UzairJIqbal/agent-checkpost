@@ -39,7 +39,7 @@ const WRAPPERS: Record<string, Wrapper> = {
   exec: { flags: 'cl', values: 'a' },
   nohup: {},
   nice: { flags: '0123456789', values: 'n', longValues: ['adjustment'] },
-  time: { flags: 'ahlp', local: true },
+  time: { flags: 'ahlp', local: true, assigns: true },
   timeout: { flags: 'fpv', values: 'ks', long: ['foreground', 'preserve-status', 'verbose'], longValues: ['kill-after', 'signal'], skip: 1 },
   gtimeout: { flags: 'fpv', values: 'ks', long: ['foreground', 'preserve-status', 'verbose'], longValues: ['kill-after', 'signal'], skip: 1 },
   xargs: {
@@ -137,7 +137,11 @@ function unwrapOnce(inner: Inner): string[] | null {
     }
     if (name === 'xargs' && (flag.name === 'I' || flag.name === 'J')) replace = value;
   }
-  while (wrapper.assigns === true && args[at]?.includes('=') === true) {
+  // `time` stands in front of a whole pipe, so `time ! cmd` runs cmd. The `!` swaps
+  // success and failure, so after a `cd` we no longer know which way it went.
+  for (; name === 'time' && args[at] === '!'; at += 1) inner.repeated = true;
+  // zsh's `env =rm x` runs rm: `=rm` sets nothing.
+  while (wrapper.assigns === true && (args[at] ?? '').indexOf('=') > 0) {
     inner.assigns.push(args[at] ?? '');
     at += 1;
   }
@@ -194,7 +198,7 @@ export function scripts(words: string[], stdin: string | null): Script[] {
   if (name === 'trap') {
     const action = args[0] === '--' ? args[1] : args[0];
     // `trap - EXIT` and `trap -p` run nothing.
-    return action === undefined || action.startsWith('-') || args.length < 2 ? [] : [{ text: action, runs: 'later' }];
+    return action === undefined || /^-[lp]*$/.test(action) || args.length < 2 ? [] : [{ text: action, runs: 'later' }];
   }
   if (name === 'alias') {
     return args.filter((word) => word.includes('=')).map((word) => ({ text: word.slice(word.indexOf('=') + 1), runs: 'later' }));

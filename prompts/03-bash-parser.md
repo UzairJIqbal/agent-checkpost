@@ -241,6 +241,21 @@ These answers are worked out by hand from the design. Step 7 turns each row into
 | a heredoc with an indented line that is only the end word | the heredoc has ended there | deny (the text must use another end word) |
 | `for PATH in /tmp/evil` | only a loop | also sent as `PATH=/tmp/evil` |
 
+**Found by the differential test in step 7,** after our own tests all passed:
+
+| Trick or surprise | What went wrong | What we do |
+|---|---|---|
+| `time ! rm x`, `time A=1 rm x` | read as a program named `!` or `A=1` | skip them; the rest is the command |
+| zsh `env =rm x` | `=rm` was read as a variable | a variable needs a name before the `=` |
+| `cd x && a 2>&1 \| b` (everyday) | the grammar puts the `cd` inside the pipe | run the left part first, then the pipe |
+| `cd x && a &`, `cd x && a > f 2>&1 &` | in zsh the `cd` runs in this shell, in bash it does not | both folders count |
+| `a <<EOF \|\| cd x && b` | the end folder was taken as certain | both outcomes count |
+| `a <<EOF \| cd x && b` | bash runs the piped `cd` in a copy of the shell, zsh does not | ask |
+| `echo a >&2-` | read as closing descriptor 2; zsh writes a file named `2-` | also a file |
+| `cp a -f`, `touch a -f` | read as a flag; on macOS flags end at the first file | also checked as a file |
+| `trap '-a; rm x' EXIT` | read as a flag | parsed as commands |
+| `[[a > f ]]`, `[ a` over several lines, `<<'EOF'}`, `{a>b}`, `time else`, `>&-2`, `cp a -2>f`, `>&"a'b'"`, `>! f cmd` | the grammar and the shells disagree | deny, all rare |
+
 **The plan 02 checklist:**
 
 - **Covered here:** wrappers and the program's folder, redirects, file arguments, `$HOME`, `$( )`, backticks, quoted `~`. Also `find -exec`, `env -S`, `trap` and alias text, which are parsed again.
@@ -297,7 +312,7 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 - [x] 4. Splitting: all separators, subshells, substitutions, loops, functions, and the redirect and heredoc corrections. Check: each row of the first "Ways around it" table is a test.
 - [x] 5. Wrappers and text parsed again: `bash -c`, `eval`, `xargs`, `find -exec`, and the commit message case. Check: each has a dangerous case and a look-alike.
 - [x] 6. Files and `cd`. Check: `cd .. && cat .env`, `cd x; cat .env`, `(cd x); cat .env`, `cd $X && cat .env`.
-- [ ] 7. The twelve examples, and the differential test: harmless lines that print a marker run in real zsh and bash in an empty temporary folder **[starts a process]**. Whenever the marker appears, the parser must have found that command, or the answer must be ask or deny. Check: passes in both shells.
+- [x] 7. The twelve examples, and the differential test: harmless lines that print a marker run in real zsh and bash in an empty temporary folder **[starts a process]**. Whenever the marker appears, the parser must have found that command, or the answer must be ask or deny. Check: passes in both shells.
 - [ ] 8. Measure time per call, the longest allowed line and the deepest nesting. Check: numbers in `Result`.
 - [ ] 9. Run all checks, fill in `Result`, propose AGENTS.md edits.
 

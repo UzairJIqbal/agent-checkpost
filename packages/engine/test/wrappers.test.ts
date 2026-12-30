@@ -20,7 +20,7 @@ describe('a wrapped command is judged in every form', () => {
     'sudo rm x', 'sudo -u bob rm x', 'sudo -nu bob rm x', 'sudo --user=bob rm x', 'sudo --user bob rm x', 'sudo A=1 rm x', 'sudo -- rm x',
     'doas -u bob rm x', 'env rm x', 'env A=1 B=2 rm x', 'env -i rm x', 'env - rm x', 'env -u A rm x', 'env -S "rm x"', 'env -S "A=1 rm" x', 'env -C /tmp rm x',
     'command rm x', 'command -p rm x', 'builtin rm x', 'exec rm x', 'exec -a name rm x', 'nohup rm x', 'nice rm x', 'nice -n 5 rm x', 'nice -10 rm x',
-    'time rm x', 'time -p rm x', 'timeout 5 rm x', 'timeout -k 1 -s KILL 5 rm x', 'timeout $T rm x', 'gtimeout 5 rm x', 'caffeinate -t 5 rm x',
+    'time rm x', 'time -p rm x', 'time ! rm x', 'env =rm x', 'time -p ! rm x', 'time A=1 rm x', 'time ! A=1 rm x', 'timeout 5 rm x', 'timeout -k 1 -s KILL 5 rm x', 'timeout $T rm x', 'gtimeout 5 rm x', 'caffeinate -t 5 rm x',
     'noglob rm x', 'nocorrect rm x', '- rm x', '=rm x', 'repeat 2 rm x', 'coproc rm x', 'xargs rm', 'xargs -n 1 rm', 'xargs -0 -I {} rm {}', 'xargs -P4 rm',
     'sudo env nice /bin/rm x', '/usr/bin/sudo RM x', 'find . -name "*.o" -exec rm {} \\;', 'find . -execdir rm -f {} +', 'find . -ok rm {} \\;',
     "find . -exec sh -c 'rm $1' _ {} \\;", "xargs -I{} sh -c 'rm {}'",
@@ -29,7 +29,7 @@ describe('a wrapped command is judged in every form', () => {
   });
 
   it.each([
-    'sudo -u rm ls', 'env -u rm ls', 'env rm=1 ls', 'command -v rm', 'exec -a rm ls', 'timeout 5 ls rm', 'nice -n 5 echo rm x',
+    'time echo ! rm x', 'sudo -u rm ls', 'env -u rm ls', 'env rm=1 ls', 'command -v rm', 'exec -a rm ls', 'timeout 5 ls rm', 'nice -n 5 echo rm x',
     'sudo echo "rm x"', 'find . -name rm -exec ls /tmp \\;', 'repeat 2 echo rm x', 'which rm', 'echo a | xargs',
   ])('look-alike: %s', (line) => {
     expect(answer(line, RULES)).not.toBe('deny');
@@ -51,7 +51,7 @@ describe('a wrapped command is judged in every form', () => {
 describe('text that runs as commands is read again', () => {
   it.each([
     'bash -c "rm x"', "sh -c 'ls; rm x'", 'zsh -c "rm x"', '/bin/bash -lc "rm x"', 'bash -o pipefail -c "rm x"', 'bash -eo pipefail -c "rm x"',
-    'bash -c -l "rm x"', 'bash --norc -c "rm x"', 'sudo bash -c "rm x"', 'eval "rm x"', 'eval rm x', 'eval "$(ls); rm x"', "trap 'rm x' EXIT", 'trap -- "rm x" INT',
+    'bash -c -l "rm x"', 'bash --norc -c "rm x"', 'sudo bash -c "rm x"', 'eval "rm x"', 'eval rm x', 'eval "$(ls); rm x"', "trap 'rm x' EXIT", 'trap -- "rm x" INT', 'trap "-a; rm x" INT',
     "alias ll='rm x'", 'bash -c "bash -c \'rm x\'"', "sh <<'EOF'\nrm x\nEOF", 'bash -s <<EOF\nrm x\nEOF', 'sh <<< "rm x"', "bash /dev/stdin <<'EOF'\nrm x\nEOF",
     "source /dev/stdin <<'EOF'\nrm x\nEOF", 'bash -c "rm $X"', 'bash -c "$(ls) && rm x"', "sudo -s <<'EOF'\nrm x\nEOF", "exec bash -c 'rm x'",
   ])('%s', (line) => {
