@@ -74,6 +74,15 @@ describe('variables and git settings that run code', () => {
     expect(answer(line, ALLOW)).toBe('ask');
   });
 
+  // Each level is read twice, so five levels took 17 seconds.
+  it('a pager inside a pager stops at a total length', () => {
+    const quote = (text: string): string => `"${text.replace(/[\\"]/g, '\\$&')}"`;
+    const nest = (levels: number, tail: string): string => (levels === 0 ? tail : `PAGER=${quote(nest(levels - 1, tail))}`);
+    hides(nest(3, 'rm x'));
+    expect(parse(nest(5, 'a;'.repeat(20_000))).problem).toBe('too-long');
+    expect(parse(`bash -c "bash -c 'echo ${'a '.repeat(45_000)}'"`).problem).toBeUndefined();
+  });
+
   it('a git alias runs git with its own words', () => {
     expect(answer("git -c alias.p='push -f' p", ['deny! Bash git push -f*', 'allow Bash'])).toBe('deny');
     expect(answer("git -c alias.p='push -f' p", ['deny! Bash push *', 'allow Bash'])).toBe('ask');

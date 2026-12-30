@@ -62,6 +62,9 @@ const MAX_QUOTED = 32;
 /** The grammar reads a heredoc slower the longer its rows are: 35 seconds for one row of 99,000 characters. Quoted code with a longer row is not read. */
 const MAX_ROW = 2_000;
 
+/** All text read for one line, in characters: the line and every text inside it. A pager set inside a pager doubles the work at each level. */
+const MAX_READ = 400_000;
+
 /** Changing one of these changes what `~`, `$PWD` or `cd x` mean. */
 const PLACES = /^(HOME|PWD|CDPATH|cdpath)(?!\w)/;
 
@@ -95,6 +98,7 @@ export class Walker {
   private depth = 0;
   private height = 0;
   private pathText = 0;
+  private readText = 0;
   private state: State;
 
   // Some things make what we read uncertain only in combination, and maybe later
@@ -149,6 +153,8 @@ export class Walker {
   /** Read a line, or text that a shell will run as a line. */
   private line(text: string, single = false): void {
     this.deeper(() => {
+      this.readText += text.length;
+      if (this.readText > MAX_READ) throw new Unreadable('too-long');
       const { source, dashes, height } = this;
       const reading = readTree(this.parser, text);
       this.source = reading.source;
