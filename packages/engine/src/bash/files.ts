@@ -47,42 +47,53 @@ export function filesOf(words: string[]): Candidate[] {
   if (NO_FILES.has(name)) return [];
   if (READS.has(name)) return [...simple(args, ['Read']), ...lateFlags(args, 'Read')];
   if (WRITES.has(name)) return [...simple(args, ['Write']), ...lateFlags(args, 'Write')];
-  if (WRITES_AFTER_FIRST.has(name)) return simple(withoutFirst(args), ['Write']);
+  if (WRITES_AFTER_FIRST.has(name)) return afterFirst(name, args);
   if (COPIES.has(name)) return [...copies(name, args), ...lateFlags(args, 'Write')];
   if (Object.hasOwn(PATTERN_FIRST, name)) return patternFirst(name, args);
   if (name === 'find') return find(args);
   if (name === 'git' || name === 'gh') return messages(name, args);
-  return args.flatMap(guess);
+  return guesses(args);
+}
+
+/** Flags end at the first `--`. Every word after it is an operand, even `-x`. */
+function atDashes(args: string[]): { before: string[]; after: string[] } {
+  const at = args.indexOf('--');
+  return at === -1 ? { before: args, after: [] } : { before: args.slice(0, at), after: args.slice(at + 1) };
+}
+
+/** Any word may be a file. We do not know this program well enough to say more. */
+function guesses(args: string[]): Candidate[] {
+  const { before, after } = atDashes(args);
+  return [...before.flatMap(guess), ...after.flatMap(guessOperand)];
 }
 
 /** Every word that is not a flag is certainly a file. */
 function simple(args: string[], access: Candidate['access'][]): Candidate[] {
-  let flags = true;
-  return args.flatMap((word) => {
-    if (flags && word === '--') {
-      flags = false;
-      return [];
-    }
-    if (flags && isFlag(word)) return guess(word);
-    return word === '' ? [] : access.map((one) => ({ access: one, path: word, from: 'argument' as const }));
-  });
+  const { before, after } = atDashes(args);
+  return [...before.flatMap((word) => (isFlag(word) ? guess(word) : certain([word], access))), ...certain(after, access)];
+}
+
+function certain(paths: string[], access: Candidate['access'][]): Candidate[] {
+  return paths.filter((path) => path !== '').flatMap((path) => access.map((one) => ({ access: one, path, from: 'argument' as const })));
 }
 
 /** On macOS flags end at the first file: `cp a -f` writes a file named `-f`. */
 function lateFlags(args: string[], access: Candidate['access']): Candidate[] {
-  const first = args.findIndex((word) => !isFlag(word));
-  return first === -1 ? [] : args.slice(first).filter(isFlag).map((path) => ({ access, path, from: 'guess' }));
+  const { before } = atDashes(args);
+  const first = before.findIndex((word) => !isFlag(word));
+  return first === -1 ? [] : before.slice(first).filter(isFlag).map((path) => ({ access, path, from: 'guess' }));
 }
 
 function copies(name: string, args: string[]): Candidate[] {
+  const { before, after } = atDashes(args);
   // `cp -t folder a b` names the folder first, so nothing is certain.
-  if (args.some((word) => /^(-[a-zA-Z]*t|--target-directory)/.test(word))) return args.flatMap(guess);
-  const paths = args.filter((word) => !isFlag(word) && word !== '');
+  if (before.some((word) => /^(-[a-zA-Z]*t|--target-directory)/.test(word))) return guesses(args);
+  const paths = [...before.filter((word) => !isFlag(word)), ...after].filter((word) => word !== '');
   const target = paths.pop();
-  if (target === undefined) return args.flatMap(guess);
+  if (target === undefined) return guesses(args);
   return [
-    ...args.filter(isFlag).flatMap(guess),
-    ...simple(paths, name === 'mv' ? ['Read', 'Write'] : ['Read']),
+    ...before.filter(isFlag).flatMap(guess),
+    ...certain(paths, name === 'mv' ? ['Read', 'Write'] : ['Read']),
     { access: 'Write', path: target, from: 'argument' },
     // If the target is a folder, the copy lands inside it under its own name.
     ...paths.map((path): Candidate => {
@@ -94,23 +105,26 @@ function copies(name: string, args: string[]): Candidate[] {
 
 function patternFirst(name: string, args: string[]): Candidate[] {
   const { values = '', pattern = '' } = PATTERN_FIRST[name] ?? {};
-  const access: Candidate['access'][] = name === 'sed' && args.some((word) => /^(-[a-zA-Z]*i|--in-place)/.test(word)) ? ['Read', 'Write'] : ['Read'];
   const out: Candidate[] = [];
-  let needsPattern = !args.some((word) => new RegExp(`^-[a-zA-Z]*[${pattern}]|^--(regexp|expression|file|from-file)`).test(word));
+  const operands: string[] = [];
+  let end = args.length; // where the flags end
   for (let i = 0; i < args.length; i += 1) {
     const word = args[i] ?? '';
-    if (isFlag(word)) {
-      // `-e TEXT`: the next word is text. `-eTEXT` is text too.
+    if (i > end) operands.push(word);
+    else if (word === '--') end = i;
+    else if (isFlag(word)) {
+      // `-e TEXT`: the next word is text, even if it is `--`. `-eTEXT` is text too.
       const flag = word.slice(-1);
       const takesNext = /^-[a-zA-Z]+$/.test(word) && values.includes(flag);
       // `-A 3` takes a number. If something else follows, it may be a file.
-      if (takesNext && (!'ABCmj'.includes(flag) || /^\d+$/.test(args[i + 1] ?? ''))) i += 1;
+      if (takesNext && (!'ABCmjl'.includes(flag) || /^\d+$/.test(args[i + 1] ?? ''))) i += 1;
       else if (!/^-e/.test(word)) out.push(...guess(word));
-    } else if (word === '' || word === '--') continue;
-    else if (needsPattern) needsPattern = false;
-    else out.push(...simple([word], access));
+    } else if (word !== '') operands.push(word);
   }
-  return out;
+  const flags = args.slice(0, end);
+  const hasPattern = flags.some((word) => new RegExp(`^-[a-zA-Z]*[${pattern}]|^--(regexp|expression|file|from-file)`).test(word));
+  const inPlace = name === 'sed' && flags.some((word) => /^(-[a-zA-Z]*i|--in-place)/.test(word));
+  return [...out, ...certain(hasPattern ? operands : operands.slice(1), inPlace ? ['Read', 'Write'] : ['Read'])];
 }
 
 function find(args: string[]): Candidate[] {
@@ -118,13 +132,15 @@ function find(args: string[]): Candidate[] {
   const starts = first === -1 ? args : args.slice(0, first);
   const access: Candidate['access'][] = args.includes('-delete') ? ['Read', 'Write'] : ['Read'];
   const out = simple(starts, access);
+  let flags = true;
   for (let i = starts.length; i < args.length; i += 1) {
     const word = args[i] ?? '';
     if (/^-(i?name|i?path|i?wholename|i?regex|i?lname|type|size|mtime|mmin|maxdepth|mindepth|perm|user|group)$/.test(word)) i += 1;
     else if (/^-(exec|ok)(dir)?$/.test(word)) {
       // The command inside is judged on its own.
       while (i < args.length && args[i] !== ';' && !(args[i] === '+' && args[i - 1] === '{}')) i += 1;
-    } else out.push(...guess(word));
+    } else if (word === '--') flags = false;
+    else out.push(...(flags ? guess(word) : guessOperand(word)));
   }
   return out;
 }
@@ -136,6 +152,10 @@ function messages(name: string, args: string[]): Candidate[] {
   let subcommand = '';
   for (let i = 0; i < args.length; i += 1) {
     const word = args[i] ?? '';
+    if (word === '--') {
+      out.push(...args.slice(i + 1).flatMap(guessOperand));
+      break;
+    }
     if (name === 'git' && subcommand === '' && word === '-C') {
       i += 1;
       const next = args[i] ?? '';
@@ -174,15 +194,28 @@ function guess(word: string): Candidate[] {
     }
   }
   paths.delete('');
-  return [...paths].flatMap((path): Candidate[] => [
-    { access: 'Read', path, from: 'guess' },
-    { access: 'Write', path, from: 'guess' },
-  ]);
+  return [...paths].flatMap(readAndWrite);
 }
 
-function withoutFirst(args: string[]): string[] {
-  const first = args.findIndex((word) => !isFlag(word));
-  return args.filter((_, index) => index !== first);
+/** A word after `--`: the whole word may be a file, and what it may hide still counts (`npm run x -- --file=.env`). */
+function guessOperand(word: string): Candidate[] {
+  return [...(isFlag(word) ? readAndWrite(word) : []), ...guess(word)];
+}
+
+function readAndWrite(path: string): Candidate[] {
+  return [
+    { access: 'Read', path, from: 'guess' },
+    { access: 'Write', path, from: 'guess' },
+  ];
+}
+
+/** `chmod 600 a b`: the first word is not a file. In `chmod -w a` the mode looks like a flag, so `a` is a file. */
+function afterFirst(name: string, args: string[]): Candidate[] {
+  const { before, after } = atDashes(args);
+  const first = before.findIndex((word) => !isFlag(word));
+  if (name === 'chmod' && before.some((word) => /^-[rwxXst]/.test(word))) return simple(args, ['Write']);
+  if (first === -1) return [...before.flatMap(guess), ...certain(after.slice(1), ['Write'])];
+  return [...simple(before.filter((_, index) => index !== first), ['Write']), ...certain(after, ['Write'])];
 }
 
 function isFlag(word: string): boolean {

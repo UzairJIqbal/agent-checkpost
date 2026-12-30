@@ -297,7 +297,8 @@ export function scripts(words: string[], stdin: string | null): Script[] {
     return args.filter((word) => word.includes('=')).map((word) => ({ text: word.slice(word.indexOf('=') + 1), runs: 'later' }));
   }
   if (name === 'source' || name === '.') {
-    return args[0] !== undefined && isStdin(args[0]) ? [{ text: stdin ?? UNKNOWN, runs: 'here' }] : [];
+    const file = args[0] === '--' ? args[1] : args[0];
+    return file !== undefined && isStdin(file) ? [{ text: stdin ?? UNKNOWN, runs: 'here' }] : [];
   }
   if (name === 'fish') return fishTexts(args, stdin).map((text) => ({ text: likeBash(text) ? text : UNKNOWN, runs: 'bash' }));
   if (!SHELLS.has(name)) return [];
