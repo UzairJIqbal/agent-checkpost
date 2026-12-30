@@ -14,7 +14,7 @@ describe('the longest line is answered in time', () => {
     ['a word full of `=~`', `x ${fill('=~a')}`, 'ask'],
     ['nothing but errors', fill('a )'), 'deny'],
     ['a long folder and thousands of files', `cd ${'d'.repeat(900)}; cd b; cd c; cd e; x ${fill('a ')}`, 'deny'],
-  ])('%s', { timeout: 10_000 }, (_, line, expected) => {
+  ])('%s', { timeout: 6_000 }, (_, line, expected) => {
     expect(answer(line, ['allow Bash'])).toBe(expected);
   });
 });
@@ -25,6 +25,19 @@ describe('too many commands inside commands', () => {
     ['find in find', `${'find . -exec '.repeat(9)}ls`],
   ])('%s: refused', (_, line) => {
     expect(parse(line).problem).toBe('too-deep');
+  });
+
+  // A count, not the point where JavaScript runs out of stack: that point moves,
+  // so a new hook process and a warm replay could answer the same line differently.
+  it.each([
+    ['&&', (n: number) => `${'ls && '.repeat(n)}ls`, 395, 405],
+    ['subshells', (n: number) => `${'( '.repeat(n)}ls${' )'.repeat(n)}`, 395, 405],
+    ['$( )', (n: number) => `echo ${'$('.repeat(n)}ls${')'.repeat(n)}`, 130, 140],
+    ['in a heredoc', (n: number) => `cat <<E\n${'$(echo '.repeat(n)}ls${')'.repeat(n)}\nE`, 190, 205],
+    ['added up through bash -c', (n: number) => `${'( '.repeat(200)}bash -c "${'( '.repeat(n)}ls${' )'.repeat(n)}"${' )'.repeat(200)}`, 180, 205],
+  ])('levels of %s: fine up to the limit, refused after it', (_, line, fine, over) => {
+    expect(parse(line(fine)).problem).toBeUndefined();
+    expect(parse(line(over)).problem).toBe('too-deep');
   });
 
   it('a few are fine', () => {

@@ -64,6 +64,14 @@ const SETS_VARIABLES = new Set(['export', 'declare', 'typeset', 'local', 'readon
 /** How deep commands inside commands (`bash -c`, `eval`, backticks, `find -exec`) may go. */
 const MAX_DEPTH = 8;
 
+/**
+ * How many levels of the syntax tree we walk, text inside text added up. The walk
+ * calls itself once or more per level, and in a new process JavaScript runs out of
+ * room for that at about 1,100 levels. That point moves with the process, so the
+ * hook and replay could disagree. A count gives both the same answer.
+ */
+const MAX_HEIGHT = 400;
+
 /** Words with a meaning of their own at the start of a command. As a program name they are a misreading. */
 const RESERVED = new Set([
   '{', '}', '!', 'if', 'then', 'elif', 'else', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac', 'select',
@@ -78,6 +86,7 @@ export class Walker {
   private source = '';
   private dashes = new Set<number>();
   private depth = 0;
+  private height = 0;
   private pathText = 0;
   private state: State;
 
@@ -105,11 +114,13 @@ export class Walker {
   /** Read a line, or text that a shell will run as a line. */
   private line(text: string, single = false): void {
     this.deeper(() => {
-      const { source, dashes } = this;
+      const { source, dashes, height } = this;
       const reading = readTree(this.parser, text);
       this.source = reading.source;
       this.dashes = reading.dashes;
+      this.height += reading.height;
       try {
+        if (this.height > MAX_HEIGHT) throw new Unreadable('too-deep');
         if (single && reading.tree.rootNode.namedChildCount > 1) throw new Unreadable('unsupported');
         this.statements(reading.tree.rootNode.children);
         // A `-` that no command claimed is something we do not understand.
@@ -118,6 +129,7 @@ export class Walker {
         reading.tree.delete();
         this.source = source;
         this.dashes = dashes;
+        this.height = height;
       }
     });
   }

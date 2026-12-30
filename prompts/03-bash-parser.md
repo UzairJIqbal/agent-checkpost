@@ -266,6 +266,7 @@ These answers are worked out by hand from the design. Step 7 turns each row into
 | `=~a=~a…` in one word | 15 s | skip what is already unknown |
 | a heredoc full of `$a` | 11 s | look pieces up by position |
 | `xargs xargs xargs …`, `find -exec find -exec …` | not measured: each level copies the rest of the line | deny more than 15 wrappers, or more than 8 levels |
+| very deep nesting | not slow, but the limit was the point where JavaScript ran out of stack: 429 levels of `$( )` in a new process, 955 in a warm one | count tree levels and deny above 400 |
 
 **The plan 02 checklist:**
 
@@ -370,13 +371,14 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 
 - `@agent-checkpost/engine/bash` exports `createBashParser({ runtime, grammar })`; its `parse(line, { cwd, home, shell })` returns the call that `decide` judges. Nothing calls it yet: the hook and replay plans will.
 - **Files:** in `packages/engine/src/bash/`, `tree.ts` (parsing, the syntax allowlist), `words.ts` (quotes, unknown pieces), `walk.ts` (the walk through a line), `wrappers.ts`, `files.ts` (which words are files), `folders.ts` (`cd`) and `index.ts`. `walk.ts` is over 1,000 lines, because most corrections live there; splitting it is a possible later clean-up.
-- **Tests:** 701 pass in the whole repo. The twelve examples are tests, word for word. An ask or deny on Edit also stops `echo > X`.
-- **Differential test:** the normal test run uses a small set. The full set (about 2.5 minutes, `DIFFERENTIAL=all`) passed on the final code with three new random seeds, 15, 16 and 17, in real zsh and bash.
+- **Tests:** 706 pass in the whole repo. The twelve examples are tests, word for word. An ask or deny on Edit also stops `echo > X`.
+- **Differential test:** the normal test run uses a small set. The full set (about 2.5 minutes, `DIFFERENTIAL=all`) passed on the final code with two new random seeds, 18 and 19, in real zsh and bash. Seeds 15, 16 and 17 passed just before the nesting count was added.
 - **Mutation check:** two redirect corrections were removed, one at a time. Not giving words back to `rm >x -rf ~` failed 5 tests; reading only `!` in `>! .env` failed 3. Both were also caught by the real shells, not only by our own examples.
 - **Dependencies added:** `web-tree-sitter` 0.27.3 and, for development, `tree-sitter-bash` 0.25.1, as approved. Its install script never runs.
 - **Time per call (step 8):** in Low Power Mode a Bash call takes 175 ms in all, 35 ms more than a `Read` call, with the two V8 settings; without them, 313 ms more. See "Cost". Not measured yet: the whole check on mains power.
 - **Longest line:** 100,000 characters stays the limit. About 65 kinds of line at 99,000 characters all finish, parse and decide together, in about 2 seconds or less. The slowest is `cd a; cd a; …` at 2.1 seconds. A file or commit message of that size written through a heredoc takes under 10 ms.
-- **Deepest nesting:** commands inside text (`eval`, `bash -c`) stop at 8 levels and wrappers at 15. Ordinary nesting goes much further: 200 levels of `$( )` and 1,000 of `if` still pass; all six kinds I tried deny at 5,000. The slowest took 148 ms. A line that joins about 2,500 commands with `&&` also denies as too deep; 626 is fine.
+- **Deepest nesting:** a line may use 400 levels of its syntax tree, text inside text added up. That is about 130 levels of `$( )`, or 397 commands joined with `&&`. Commands inside text (`eval`, `bash -c`) stop at 8 levels and wrappers at 15. The answer is the same in a new process, a warm one, and one with half the stack.
+- **Everyday lines:** 56 typical agent lines (commits, heredocs, `gh pr create`, loops, functions, `python3 -c`, `curl | jq`, dev servers) were parsed, not run, with one rule that allows Bash. None is denied. In zsh 16 ask and in bash 18: the two extra are commit and PR texts with an apostrophe (choice 4).
 
 ## What we learned
 
@@ -384,6 +386,7 @@ Both are free, MIT licensed, and need your approval. Tests use `@types/node`, wh
 - **A tree without errors is not a correct tree.** The grammar misplaces words, redirects and heredoc text without saying so. The allowlist of syntax types is what keeps a new surprise from slipping through.
 - **zsh and bash disagree more than expected,** even on everyday lines (`cd x && a &`). When they do, both readings are judged.
 - **Slow is a kind of failure.** A line within the length limit could take 98 seconds. Test the longest line of every shape, not only one long line.
-- **A test that runs real shells needs its own guard.** Random lines are not harmless just because their parts are: a deleted letter turned `exec` into `ex`, an editor. No harm was done. The test's `PATH` now holds only harmless programs, each shell runs in a nested temporary folder, and the whole process group is stopped at the timeout, because `coproc` had left shells running. The guard must also fail loudly: at first it skipped harmless lines without saying so.
+- **A test that runs real shells needs its own guard.** Random lines are not harmless just because their parts are: a deleted letter turned `exec` into `ex`, an editor. No harm was done. The test's `PATH` now holds only harmless programs, each shell runs in a nested temporary folder, and the whole process group is stopped at the timeout, because `coproc` had left 504 shells running. Before the nested folder, 31 files of 0 to 3 bytes were written beside the test folders in the system's temporary folder. All of it was cleaned up. The guard must also fail loudly: at first it skipped harmless lines without saying so.
+- **A limit must be a count we chose.** The nesting limit was first a stack overflow that we caught. It failed closed, but the hook and replay could have answered the same line differently. A review found it after every test had passed.
 - **Two V8 settings matter more than our own code.** Without them a Bash call takes 278 ms longer in Low Power Mode.
 - **What people will notice when writing rules:** an allow on `./deploy.sh` or `node_modules/.bin/tsc` alone gives no decision, because the form without the folder (`deploy.sh`, `tsc`) needs an allow too. Programs that start others but are not in the wrapper table (`su`, `ssh`, `script`, `arch`, `stdbuf`) are judged as written.

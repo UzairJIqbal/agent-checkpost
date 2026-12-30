@@ -46,6 +46,8 @@ export type Reading = {
   source: string;
   /** Places where the grammar dropped a lone `-` before a redirect: `python3 - <<EOF`. */
   dashes: Set<number>;
+  /** How many levels the tree has. */
+  height: number;
 };
 
 /** Parse a line, or throw Unreadable. */
@@ -87,7 +89,7 @@ function parseClean(parser: Parser, line: string, known: ReadonlySet<string>): R
       if (tree?.rootNode.descendantForIndex(moved.at, moved.at)?.parent?.type !== 'heredoc_redirect') throw new Unreadable('syntax');
     }
     if (tree === null || tree.rootNode.hasError) throw new Unreadable('syntax');
-    return { tree, source, dashes: check(tree, source, known) };
+    return { tree, source, dashes: check(tree, source, known), height: heightOf(tree) };
   } catch (error) {
     tree?.delete();
     throw error;
@@ -142,6 +144,29 @@ function check(tree: Tree, line: string, known: ReadonlySet<string>): Set<number
         if (cursor.gotoParent()) continue;
         gap(line.length);
         return dashes;
+      }
+    }
+  } finally {
+    cursor.delete();
+  }
+}
+
+/** Counted over the whole tree, also inside heredocs, which `check` skips. */
+function heightOf(tree: Tree): number {
+  const cursor = tree.walk();
+  try {
+    // The cursor's own `currentDepth` counts from the top each time, which is slow on a deep tree.
+    let depth = 0;
+    let height = 0;
+    for (;;) {
+      if (cursor.gotoFirstChild()) {
+        depth += 1;
+        height = Math.max(height, depth);
+        continue;
+      }
+      while (!cursor.gotoNextSibling()) {
+        if (!cursor.gotoParent()) return height;
+        depth -= 1;
       }
     }
   } finally {

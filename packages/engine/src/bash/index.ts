@@ -47,7 +47,7 @@ function parse(parser: Parser, line: string, { cwd, home, shell }: Start): BashC
     };
   } catch (error) {
     if (error instanceof Unreadable) return refuse(error.problem);
-    // A stack overflow on very deep nesting, or a crash in the library.
+    // A crash in the library, or a stack overflow. The limits in walk.ts are there to stop a line long before that.
     return refuse(error instanceof RangeError ? 'too-deep' : 'syntax');
   }
 }
