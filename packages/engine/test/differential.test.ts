@@ -40,6 +40,24 @@ const PLACES = [
   'mkdir -p e/d; CDPATH=e; cd d; @', 'mkdir d; alias go="cd d"; @', "mkdir d; trap '@' EXIT; cd d", 'mkdir d; while true; do cd d; break; done; @', 'mkdir d; true && { cd d; true; } && @', 'mkdir d; cat <<EOF && cd d && @\nEOF', 'mkdir d; cd d <<EOF; @\nEOF', 'mkdir d; cat <<EOF || cd d && @\nEOF', 'mkdir d; cd d >f; @', 'mkdir d; env cd d; @', 'mkdir d; time cd d; @',
 ];
 
+/** Quoted code in an array index. The shell expands an index a second time, so the marker is printed. `@` is the quoted name. */
+const INDEXES = [
+  "printf -v '@' y", "printf -v'@' y", "print -v '@' y", "let '@'", "let '@=1'", 'let "@"', "read '@' <<< 1", "read -r '@' <<< 1", "getopts x '@' -x", "declare '@=1'", "declare '@'", "typeset '@=1'", "export '@=1'", "readonly '@=1'", "unset '@'", "unset -v '@'",
+  "f() { local '@=1'; }; f", "test -v '@'", "[ -v '@' ]", "[[ -v '@' ]]", "[[ '@' -eq 0 ]]", "[[ 0 -lt '@' ]]", "declare -i x='@'", "integer x='@'", "(('@'))", "echo $(('@'))", "((a['$(echo HIT >&2)']))", "a['$(echo HIT >&2)']=1", "command let '@'", "builtin printf -v '@' y",
+  "x='@'; ((x))", "x='@'; echo $((x))", "x='@'; let x", "x='@'; [[ x -eq 0 ]]", "x='@'; declare -i y=x", "x='@'; a[x]=1", "x='@'; echo ${a[x]}", "x='@'; read 'a[x]' <<< 1", "x='@'; unset 'a[x]'", "x='@'; y=x; ((y))", "x='@'; echo ${HOME:x}", "x=('@'); ((x))", "x='$(echo HIT >&2)'; ((a[$x]))", "x='a['; x+='$(echo HIT >&2)]'; ((x))",
+  "set -- '@'; (($1))", "f() { (($1)); }; f '@'", "echo '@' | { read x; ((x)); }", "echo '@' | while read x; do ((x)); done", "for x in '@'; do ((x)); done", "read x <<'E'\n@\nE\n((x))", "for ((x='@';x<1;x++)); do echo; done", "x='@'; for ((i=x;i<1;i++)); do echo; done", "export x='@'; bash -c '((x))'", "bash -c 'let \"$1\"' _ '@'",
+];
+const NAMES = ['a[$(echo HIT >&2)]', 'a[`echo HIT >&2`]', 'a[<(echo HIT >&2)]', 'a[1+$(echo HIT >&2)]'];
+
+/** Variables whose value runs as code. */
+const VARIABLES = [
+  "PS4='@'; set -x; true", "PS4+='@'; set -x; true", "for PS4 in '@'; do set -x; true; done", "read PS4 <<< '@'; set -x; true", "printf -v PS4 '%s' '@'; set -x; true", "declare PS4='@'; set -x; true", "setopt promptsubst; PS4='@'; set -x; true", "PS4='@' bash -xc true", "env PS4='@' bash -xc true", "export PS4='@'; bash -xc true",
+  "BASH_ENV='@' bash -c true", "env BASH_ENV='@' bash -c true", "export BASH_ENV='@'; bash -c true", "ENV='@' sh -ic true", "export ENV='@'; sh -ic true",
+];
+
+/** After `--` every word is a file, even one that looks like a flag. */
+const DASHES = ['touch -- -f', 'touch -- a -f', 'touch -- -f --', 'cp /dev/null -- -f', 'cp -- /dev/null -f', 'echo a | tee -- -f', 'echo a | tee -a -- -f g', 'mkdir d; cd -- d; touch -- -f', 'nice touch -- -f', 'command touch -- -f'];
+
 const join = (ways: string[], inner: string[]): string[] => ways.flatMap((way) => inner.map((text) => way.split('@').join(text)));
 
 /** Harmless pieces that change what a line means. */
@@ -158,6 +176,23 @@ describe('what the shells run, the parser finds', { timeout: 600_000 }, () => {
     expect(got.refused).toEqual([]);
     expect(got.files).toBeGreaterThan(300);
     expect(got.asked).toBeLessThan(got.files / 3);
+  });
+
+  it('code hidden in quoted names and in variables', async () => {
+    const names = join(INDEXES, NAMES);
+    const got = await compare([...names, ...names.map((line) => `a=(1 2); ${line}`), ...join(VARIABLES, ['$(echo HIT >&2)', '`echo HIT >&2`'])]);
+    expect(got.missed).toEqual([]);
+    expect(got.refused).toEqual([]);
+    expect(got.hits).toBeGreaterThan(200);
+    expect(got.asked).toBeLessThan(got.hits / 3);
+  });
+
+  it('files after --', async () => {
+    const got = await compare(DASHES);
+    expect(got.missed).toEqual([]);
+    expect(got.refused).toEqual([]);
+    expect(got.files).toBeGreaterThanOrEqual(DASHES.length * 2);
+    expect(got.asked).toBe(0);
   });
 
   // `echo "$(cat <<'EOF' … EOF)"`, the way Claude Code writes a commit message. bash 3.2

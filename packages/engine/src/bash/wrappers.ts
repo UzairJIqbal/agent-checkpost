@@ -2,6 +2,7 @@
 // (`bash -c "rm x"`). Pure: words in, the inner words or text out.
 // Words are plain text in which UNKNOWN stands for what we cannot know.
 import { UNKNOWN } from '../match.js';
+import { gitSettingCode } from './hidden.js';
 import { Unreadable } from './words.js';
 import { FISH, GIT, WRAPPERS, type Wrapper } from './wrapper-table.js';
 
@@ -56,7 +57,7 @@ function bareProgram(inner: Inner): string[] | null {
 function unwrapOnce(inner: Inner): string[] | null {
   const [program, ...args] = inner.words;
   const name = programName(program);
-  if (name === 'git') return rebase(inner, args);
+  if (name === 'git') return git(inner, args);
   const wrapper = Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name] : undefined;
   if (wrapper === undefined) return null;
   if (name === 'su') return su(inner, args, wrapper);
@@ -196,9 +197,14 @@ function parallel(inner: Inner, words: string[], quoted: boolean): string[] | nu
   return null;
 }
 
-/** `git rebase -x "cmd"` runs cmd in the top folder of the repository, which we do not know. */
-function rebase(inner: Inner, args: string[]): null {
+/** Git starts other programs from its settings (`-c core.pager=cmd`) and from `git rebase -x "cmd"`. */
+function git(inner: Inner, args: string[]): null {
   const start = readFlags(args, 0, GIT);
+  for (const { name, value } of start.flags) {
+    if (name !== 'c' && name !== 'config-env') continue;
+    for (const text of gitSettingCode(value, name === 'config-env')) inner.texts.push({ text, runs: 'bash' });
+  }
+  // `rebase` runs its commands in the top folder of the repository, which we do not know.
   const at = start.unknown ? args.indexOf('rebase', start.at) : start.at;
   if (at === -1 || args[at] !== 'rebase') return null;
   for (let i = at + 1; i < args.length && args[i] !== '--'; i += 1) {

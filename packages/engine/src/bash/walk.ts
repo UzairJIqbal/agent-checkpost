@@ -5,6 +5,7 @@ import type { Node, Parser } from 'web-tree-sitter';
 import { UNKNOWN } from '../match.js';
 import { filesOf } from './files.js';
 import { changeFolder, resolve } from './folders.js';
+import { evaluated, indexCode, quotesCode, settings, variableCode } from './hidden.js';
 import { readTree } from './tree.js';
 import { decodeAnsi, HOLE, Unreadable, WordBuilder } from './words.js';
 import { findCommands, programName, scripts, unwrap } from './wrappers.js';
@@ -55,6 +56,9 @@ const MAX_FOLDERS = 8;
 /** All paths of one line together, in characters. A long folder in front of thousands of names is slow to judge. */
 const MAX_PATH_TEXT = 2_000_000;
 
+/** With more quoted code than this on a line that does arithmetic we stop reading it, and only ask. */
+const MAX_QUOTED = 32;
+
 /** Changing one of these changes what `~`, `$PWD` or `cd x` mean. */
 const PLACES = /^(HOME|PWD|CDPATH|cdpath)(?!\w)/;
 
@@ -96,6 +100,8 @@ export class Walker {
   private redefined = false; // a function, alias or trap: `cat` or `cd` may not be what it seems
   private moves = 0; // how many times a `cd` was seen
   private catRead = false; // we took the text of `$(cat <<EOF …)` as known
+  private sums = false; // arithmetic, which runs code inside a variable's value: `x='a[$(cmd)]'; ((x))`
+  private readonly quoted = new Set<string>(); // known text with `$(…)` in it, which such a value could be
 
   constructor(
     private readonly parser: Parser,
@@ -108,7 +114,33 @@ export class Walker {
   /** Read a whole line. */
   read(line: string): void {
     this.line(line);
+    if (this.sums) this.readQuoted();
     if (this.doubt || (this.redefined && (this.moves > 0 || this.catRead))) this.record([{ assign: [], words: [UNKNOWN] }]);
+  }
+
+  /**
+   * The line does arithmetic, and has quoted code that may reach it through a
+   * variable, a pipe or a heredoc. We do not follow which: it asks, and a deny on
+   * the code inside applies. Most of this text is prose, so what we cannot read only asks.
+   */
+  private readQuoted(): void {
+    let count = 0;
+    // The set may grow while we read it.
+    for (const text of this.quoted) {
+      const code = indexCode(text, true);
+      if (code === null) continue;
+      this.record([{ assign: [], words: [UNKNOWN] }]);
+      count += 1;
+      if (count > MAX_QUOTED) return;
+      const { state, depth } = this;
+      try {
+        this.expanded(code);
+      } catch (error) {
+        if (!(error instanceof Unreadable)) throw error;
+      }
+      this.state = state;
+      this.depth = depth;
+    }
   }
 
   /** Read a line, or text that a shell will run as a line. */
@@ -134,7 +166,7 @@ export class Walker {
     });
   }
 
-  /** Go one level into commands inside commands. An error ends the whole line, so nothing is put back then. */
+  /** Go one level into commands inside commands. An error ends the whole line, so nothing is put back then (`readQuoted` does it itself). */
   private deeper(run: () => void): void {
     if (this.depth >= MAX_DEPTH) throw new Unreadable('too-deep');
     this.depth += 1;
@@ -426,7 +458,9 @@ export class Walker {
     // `for PATH in /tmp/evil` changes PATH just as `PATH=/tmp/evil` does.
     const values = node.childrenForFieldName('value').filter((value) => value.isNamed);
     const texts = values.length === 0 ? [UNKNOWN] : values.map((value) => this.word([value]));
-    for (const text of texts) this.record([{ assign: [`${name.text}=${text}`], words: [] }]);
+    const sets = texts.map((text) => `${name.text}=${text}`);
+    for (const one of sets) this.record([{ assign: [one], words: [] }]);
+    this.variables(sets);
     this.assigned([name.text]);
     this.settle();
     this.statement(body);
@@ -453,7 +487,8 @@ export class Walker {
 
   /** `(( … ))` does what `let "…"` does, so it is judged as that command. */
   private arithmetic(nodes: Node[]): void {
-    for (const node of nodes) this.nested(node);
+    this.sums = true;
+    for (const node of nodes) this.nested(node, true);
     const text = nodes.map((node) => node.text).filter((part) => !['((', '))', ';'].includes(part)).join('; ');
     this.record([{ assign: [], words: ['let', /[$`]/.test(text) ? UNKNOWN : text] }]);
     if (/\b(HOME|PWD|CDPATH)\b/.test(text)) this.doubt = true;
@@ -493,6 +528,7 @@ export class Walker {
     node.children.forEach(collect);
     this.around(tail, () => {
       this.record([draft]);
+      this.evaluate(draft.words);
       this.settle();
     });
   }
@@ -548,6 +584,7 @@ export class Walker {
     } else if (assign.length > 0) {
       this.record([{ assign, words }]);
       this.assigned(assign);
+      this.variables(assign);
     }
     for (const next of draft.after) next();
   }
@@ -567,6 +604,35 @@ export class Walker {
     }
   }
 
+  /** `PAGER="rm x"` runs nothing now, but the next `git log` may. So it asks, unless a rule denies the command inside. */
+  private variables(assignments: string[]): void {
+    for (const assignment of new Set(assignments)) {
+      const code = variableCode(assignment);
+      if (code === null) continue;
+      this.record([{ assign: [], words: [UNKNOWN] }]);
+      this.isolated(() => {
+        for (const text of code.scripts) this.script(text);
+        for (const text of code.expanded) this.expanded(text);
+      }, { stdin: UNKNOWN, shell: 'bash' });
+    }
+  }
+
+  /** Read the words that the shell expands a second time, such as `a[$(cmd)]` in `unset 'a[$(cmd)]'`. */
+  private evaluate(words: string[]): void {
+    const { names, sums } = evaluated(words);
+    if (names.some((text) => text.includes('[')) || sums.some((text) => /[^-+\d\s]/.test(text))) this.sums = true;
+    for (const text of [...names, ...sums]) this.index(text);
+  }
+
+  private index(text: string, anywhere = false): void {
+    const code = indexCode(text, anywhere);
+    if (code === null) return;
+    this.record([{ assign: [], words: [UNKNOWN] }]);
+    this.isolated(() => {
+      this.expanded(code);
+    });
+  }
+
   /** One simple command: record it in every form, then follow what it does. */
   private run(assign: string[], spellings: string[][], stdin: string | null): void {
     const inners = spellings.map(unwrap);
@@ -579,6 +645,8 @@ export class Walker {
       const set = [...assign, ...assigns];
       if (set.some((text) => /^(CDPATH|cdpath|PWD)\b/.test(text))) this.doubt = true;
       const home = set.some((text) => /^HOME\b/.test(text)) ? UNKNOWN : this.state.home;
+      this.variables([...set, ...settings(words, stdin)]);
+      this.evaluate(words);
       const here = folder === null ? this.state.here : this.state.here.map((from) => resolve(from, folder));
 
       // If a wrapper hides the command, its words may still name files.
@@ -621,6 +689,14 @@ export class Walker {
   private script(text: string): void {
     if (text.includes(UNKNOWN)) this.record([{ assign: [], words: [UNKNOWN] }]);
     if (text.replaceAll(UNKNOWN, '').trim() !== '') this.line(text.replaceAll(UNKNOWN, HOLE));
+  }
+
+  /** Text in which only `$(…)` and backticks run, whatever quotes stand around them: the same as the body of a heredoc. */
+  private expanded(text: string): void {
+    let mark = 'END';
+    while (text.includes(mark)) mark += 'X';
+    this.line(`: <<${mark}\n${text.replaceAll(UNKNOWN, HOLE)}\n${mark}`);
+    this.found.commands.pop(); // our own `:`
   }
 
   private assignment(node: Node): string {
@@ -800,7 +876,7 @@ export class Walker {
 
   /** The body as the program receives it. Commands inside an unquoted body run, so they are walked. */
   private heredocText(text: string, start: number, node: Node | undefined, quoted: boolean): string {
-    if (quoted) return text;
+    if (quoted) return this.known(text);
     const pieces = new Map((node?.children ?? []).filter((child) => child.type !== 'heredoc_content').map((child) => [child.startIndex - start, child]));
     let out = '';
     for (let i = 0; i < text.length; i += 1) {
@@ -825,7 +901,7 @@ export class Walker {
         throw new Unreadable('unsupported');
       } else out += char;
     }
-    return out;
+    return this.known(out);
   }
 
   // ---- Words -------------------------------------------------------------
@@ -833,7 +909,13 @@ export class Walker {
   private word(pieces: Node[]): string {
     const builder = new WordBuilder();
     this.pieces(pieces, builder);
-    return builder.finish(this.state.home);
+    return this.known(builder.finish(this.state.home));
+  }
+
+  /** Remember text with code in it, in case the line does arithmetic. */
+  private known(text: string): string {
+    if (quotesCode(text)) this.quoted.add(text);
+    return text;
   }
 
   private pieces(pieces: Node[], builder: WordBuilder): void {
@@ -934,21 +1016,29 @@ export class Walker {
   // ---- Commands inside words ---------------------------------------------
 
   private unknown(node: Node, builder: WordBuilder): void {
-    node.children.forEach((child) => {
-      this.nested(child);
-    });
+    this.inside(node, false);
     builder.unknown();
   }
 
-  /** Walk every command inside a piece whose own value we do not need. */
-  private nested(node: Node): void {
+  /** Walk every command inside a piece whose own value we do not need. `sum`: the shell does arithmetic with it. */
+  private nested(node: Node, sum = false): void {
     if (['command_substitution', 'process_substitution', 'string', 'raw_string', 'ansi_c_string'].includes(node.type)) {
-      this.piece(node, new WordBuilder(), false);
+      const builder = new WordBuilder();
+      this.piece(node, builder, false);
+      // `((a['$(cmd)']))` runs cmd.
+      if (sum) this.index(builder.finish(this.state.home), true);
     } else if (node.childCount > 0) {
-      node.children.forEach((child) => {
-        this.nested(child);
-      });
+      this.inside(node, sum);
     } else if (node.isNamed && HIDDEN.test(node.text)) throw new Unreadable('unsupported');
+  }
+
+  private inside(node: Node, sum: boolean): void {
+    let math = sum || node.type === 'arithmetic_expansion' || (node.type === 'subscript' && !/\[\d+\]$/.test(node.text));
+    for (const child of node.children) {
+      if (node.type === 'expansion' && child.type === ':') math = true; // `${a:x}` cuts at the number x
+      if (math) this.sums = true;
+      this.nested(child, math);
+    }
   }
 
   /**
